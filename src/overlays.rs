@@ -1,6 +1,7 @@
 use crate::app::*;
 use crate::i18n::LANGS;
 use crate::model::*;
+use crate::theme::Theme;
 use crate::ui::{shadow_text, text_w};
 use eframe::egui::{
     self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, FontId, Frame, Id, Margin, Order, Rect, RichText,
@@ -10,12 +11,51 @@ use serde_json::json;
 
 const WHITE: Color32 = Color32::WHITE;
 
+/// Drop-down list that opens on the `Order::Tooltip` layer, like the dialog itself. `egui::ComboBox` always opens its
+/// popup on `Order::Foreground`, which is drawn *behind* the modal dialog. Returns the index picked this frame.
+fn dropdown(ui: &mut egui::Ui, id: &str, min_width: f32, size: f32, current: &str, items: &[&str]) -> Option<usize> {
+    let popup_id = Id::new(("dropdown", id));
+    let open = ui.data(|d| d.get_temp::<bool>(popup_id)).unwrap_or(false);
+    let btn = ui.add(egui::Button::new(RichText::new(format!("{current}  \u{25be}")).size(size)).min_size(vec2(min_width, 0.0)));
+    let mut open_now = open;
+    if btn.clicked() {
+        open_now = !open;
+    }
+    let mut picked = None;
+    if open_now {
+        let area = Area::new(popup_id).order(Order::Tooltip).fixed_pos(btn.rect.left_bottom() + vec2(0.0, 2.0)).show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width((btn.rect.width() - 12.0).max(0.0));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ScrollArea::vertical().auto_shrink([true, true]).max_height(240.0).show(ui, |ui| {
+                    for (i, it) in items.iter().enumerate() {
+                        if ui.selectable_label(*it == current, RichText::new(*it).size(size)).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+            });
+        });
+        let clicked_outside = ui.ctx().input(|i| {
+            i.pointer.primary_clicked() && i.pointer.interact_pos().map_or(false, |p| !area.response.rect.contains(p) && !btn.rect.contains(p))
+        });
+        if picked.is_some() || clicked_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            open_now = false;
+        }
+    }
+    if open_now != open {
+        ui.data_mut(|d| d.insert_temp(popup_id, open_now));
+    }
+    picked
+}
+
 /// `.dialog { height: 100px }` plus the per-dialog overrides in screen.css (content height, without padding)
 fn dlg_height(id: &str) -> f32 {
     match id {
         "roomset" => 400.0,
         "localstorage" => 450.0,
-        "client" | "account" => 300.0,
+        "client" => 330.0,
+        "account" => 300.0,
         "lang" => 80.0,
         "tokenprompt" => 200.0,
         _ => 100.0,
@@ -24,6 +64,32 @@ fn dlg_height(id: &str) -> f32 {
 
 const DLG_PAD: &str = "dlg_pad";
 
+/// CSS `text-shadow: <shadow> 1px 1px` is inherited by every label inside a dialog or notification. egui labels have no
+/// shadow, so put an offset copy of each text shape drawn in `text` colour (inputs and buttons use other colours) under it.
+fn add_text_shadows(ctx: &Context, layer: egui::LayerId, from: usize, text: Color32, shadow: Color32) {
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        let end = list.next_idx().0;
+        for i in from..end {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
+                let orig = std::mem::replace(&mut cs.shape, egui::Shape::Noop);
+                if let egui::Shape::Text(t) = &orig {
+                    let section = t.galley.job.sections.first().map(|s| s.format.color).unwrap_or(t.fallback_color);
+                    let section = if section == Color32::PLACEHOLDER { t.fallback_color } else { section };
+                    if t.override_text_color.unwrap_or(section) == text {
+                        let mut s = t.clone();
+                        s.pos += vec2(1.0, 1.0);
+                        s.override_text_color = Some(shadow);
+                        cs.shape = egui::Shape::Vec(vec![egui::Shape::Text(s), orig]);
+                        return;
+                    }
+                }
+                cs.shape = orig;
+            });
+        }
+    });
+}
+
 /// `.dialog`: 400px wide content box + 10px padding + 1px #555 border, `left: 50%; margin-left: -200px;
 /// margin-top: -height/2`, `overflow: hidden`, on the blue translucent `#modal .bg`. Returns true if the backdrop was clicked.
 fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -31,15 +97,16 @@ fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) 
     let mut bg_clicked = false;
     Area::new(Id::new((id, "bg"))).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-        ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0x44, 0x88, 0xaa, 128));
+        ui.painter().rect_filled(r, 0.0, Theme::current(ctx).modal_bg);
         bg_clicked = resp.clicked();
     });
     let h = dlg_height(id);
     let min = pos2(screen.center().x - 200.0, screen.center().y - h / 2.0);
     Area::new(Id::new((id, "dlg"))).order(Order::Tooltip).fixed_pos(min).show(ctx, |ui| {
+        let (layer, shadow_from) = (ui.layer_id(), ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0));
         Frame::new()
-            .fill(Color32::from_rgb(0x22, 0x22, 0x22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x55)))
+            .fill(Theme::current(ctx).dialog_fill)
+            .stroke(Stroke::new(1.0_f32, Theme::current(ctx).dialog_stroke))
             .corner_radius(4.0)
             .inner_margin(Margin::same(10))
             .shadow(Shadow { offset: [0, 0], blur: 8, spread: 0, color: Color32::BLACK })
@@ -52,7 +119,7 @@ fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) 
                 ui.data_mut(|d| d.insert_temp(Id::new(DLG_PAD), pad));
                 {
                     let v = ui.visuals_mut();
-                    v.override_text_color = Some(WHITE);
+                    v.override_text_color = Some(Theme::current(ctx).dialog_text);
                     // browser-default <input>: white field, thin grey border, blue focus ring
                     v.extreme_bg_color = Color32::WHITE;
                     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x76, 0x76, 0x76));
@@ -66,6 +133,8 @@ fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) 
                     ScrollArea::vertical().auto_shrink([false, false]).max_height(h - 10.0).show(ui, |ui| add(ui));
                 });
             });
+        let th = Theme::current(ctx);
+        add_text_shadows(ctx, layer, shadow_from, th.dialog_text, th.dialog_shadow);
     });
     bg_clicked
 }
@@ -133,7 +202,7 @@ fn web_checkbox(ui: &mut egui::Ui, v: &mut bool, text: impl AsRef<str>, size: f3
         let c = if resp.hovered() { Color32::from_rgb(0x4f, 0x4f, 0x4f) } else { Color32::from_rgb(0x76, 0x76, 0x76) };
         painter.rect_stroke(b, 2.0, Stroke::new(1.0_f32, c), StrokeKind::Inside);
     }
-    shadow_text(&painter, pos2(b.max.x + 5.0, rect.center().y), Align2::LEFT_CENTER, text, size, WHITE);
+    shadow_text(&painter, pos2(b.max.x + 5.0, rect.center().y), Align2::LEFT_CENTER, text, size, Theme::current(ui.ctx()).dialog_text);
     resp.clicked()
 }
 
@@ -154,15 +223,17 @@ fn roman(n: usize) -> String {
 fn notif_box(ctx: &Context, id: &str, pos: egui::Pos2, pivot: Align2, title: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut closed = false;
     Area::new(Id::new(("notif", id))).order(Order::Foreground).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
+        let (layer, shadow_from) = (ui.layer_id(), ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0));
         Frame::new()
-            .fill(Color32::from_rgb(0x22, 0x22, 0x22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x55)))
+            .fill(Theme::current(ctx).notif_fill)
+            .stroke(Stroke::new(1.0_f32, Theme::current(ctx).notif_stroke))
             .corner_radius(6.0)
             .inner_margin(Margin::same(10))
             .shadow(Shadow { offset: [2, 2], blur: 5, spread: 0, color: Color32::from_black_alpha(64) })
             .show(ui, |ui| {
                 ui.set_width(width);
-                ui.style_mut().visuals.override_text_color = Some(WHITE);
+                let th = Theme::current(ctx);
+                ui.style_mut().visuals.override_text_color = Some(th.notif_text);
                 // close "x" in the top-right corner of the box
                 let top = ui.cursor().min;
                 let xr = egui::Rect::from_min_size(pos2(top.x + width - 12.0, top.y - 6.0), vec2(18.0, 22.0));
@@ -172,18 +243,20 @@ fn notif_box(ctx: &Context, id: &str, pos: egui::Pos2, pivot: Align2, title: &st
                     Align2::CENTER_CENTER,
                     "\u{00d7}",
                     FontId::proportional(20.0),
-                    if xresp.hovered() { Color32::from_rgb(0xff, 0x66, 0x66) } else { Color32::from_rgb(0xdd, 0x55, 0x55) },
+                    if xresp.hovered() { th.notif_accent } else { th.notif_accent.gamma_multiply(0.85) },
                 );
                 closed = xresp.clicked();
                 if !title.is_empty() {
                     ui.label(RichText::new(title).font(bold(16.0)));
                     let r = ui.available_rect_before_wrap();
                     let y = ui.cursor().min.y;
-                    ui.painter().line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], Stroke::new(1.0_f32, Color32::from_rgb(0xff, 0x55, 0x00)));
+                    ui.painter().line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], Stroke::new(1.0_f32, th.notif_accent));
                     ui.add_space(8.0);
                 }
                 add(ui);
             });
+        let th = Theme::current(ctx);
+        add_text_shadows(ctx, layer, shadow_from, th.notif_text, th.notif_shadow);
     });
     closed
 }
@@ -257,6 +330,7 @@ impl App {
 
         // ---------- anchored popups (sound select / midi) ----------
         let by = h - 63.0;
+        let th = Theme::current(ctx);
         match self.popup {
             Popup::Sound => {
                 let pos = self.btn_rects.get("sound").map(|r| pos2(r.min.x, r.min.y - 8.0)).unwrap_or(pos2(420.0, by - 8.0));
@@ -275,12 +349,12 @@ impl App {
                             let enabled = *pk == sel;
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
                             if enabled {
-                                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(0x2b, 0x56, 0x2b));
+                                ui.painter().rect_filled(r, 4.0, th.pack_on);
                             }
-                            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x55)), StrokeKind::Inside);
-                            ui.painter().text(r.min + vec2(6.0, 12.0), Align2::LEFT_CENTER, pk, FontId::monospace(12.0), WHITE);
+                            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, th.pack_edge), StrokeKind::Inside);
+                            ui.painter().text(r.min + vec2(6.0, 12.0), Align2::LEFT_CENTER, pk, FontId::monospace(12.0), th.pack_text);
                             if enabled {
-                                ui.painter().text(r.max - vec2(6.0, 12.0), Align2::RIGHT_CENTER, "Selected", FontId::proportional(10.0), WHITE);
+                                ui.painter().text(r.max - vec2(6.0, 12.0), Align2::RIGHT_CENTER, "Selected", FontId::proportional(10.0), th.pack_selected_text);
                             }
                             if resp.clicked() && !enabled {
                                 pick = Some(pk.clone());
@@ -300,13 +374,13 @@ impl App {
                                     || matches!(&sf2_status, crate::audio::Sf2Status::Loading(file) if file == sf);
                                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
                                 if enabled {
-                                    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(0x2b, 0x56, 0x2b));
+                                    ui.painter().rect_filled(r, 4.0, th.pack_on);
                                 }
-                                let edge = if browsing { Color32::from_rgb(0xff, 0x88, 0x44) } else { Color32::from_rgb(0x55, 0x55, 0x55) };
+                                let edge = if browsing { th.pack_browse_edge } else { th.pack_edge };
                                 ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
-                                ui.painter().text(r.min + vec2(6.0, 12.0), Align2::LEFT_CENTER, sf, FontId::monospace(12.0), WHITE);
+                                ui.painter().text(r.min + vec2(6.0, 12.0), Align2::LEFT_CENTER, sf, FontId::monospace(12.0), th.pack_text);
                                 if enabled {
-                                    ui.painter().text(r.max - vec2(6.0, 12.0), Align2::RIGHT_CENTER, "Selected", FontId::proportional(10.0), WHITE);
+                                    ui.painter().text(r.max - vec2(6.0, 12.0), Align2::RIGHT_CENTER, "Selected", FontId::proportional(10.0), th.pack_selected_text);
                                 }
                                 if resp.clicked() && !browsing {
                                     pick_sf2 = Some(sf.clone());
@@ -330,10 +404,10 @@ impl App {
                                             let on = sel_sf2.as_deref() == Some(file.as_str()) && sel_bank == p.bank && sel_patch == p.patch;
                                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
                                             if on {
-                                                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(0x2b, 0x56, 0x2b));
+                                                ui.painter().rect_filled(r, 4.0, th.pack_on);
                                             }
-                                            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x55)), StrokeKind::Inside);
-                                            ui.painter().text(r.min + vec2(6.0, 11.0), Align2::LEFT_CENTER, format!("{:03}:{:03}  {}", p.bank, p.patch, p.name), FontId::monospace(11.0), WHITE);
+                                            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0_f32, th.pack_edge), StrokeKind::Inside);
+                                            ui.painter().text(r.min + vec2(6.0, 11.0), Align2::LEFT_CENTER, format!("{:03}:{:03}  {}", p.bank, p.patch, p.name), FontId::monospace(11.0), th.pack_text);
                                             if resp.clicked() && !on {
                                                 pick_voice = Some((file.clone(), font.clone(), p.bank, p.patch));
                                             }
@@ -381,12 +455,12 @@ impl App {
                             let painter = ui.painter();
                             painter.rect_filled(r, 0.0, if on { Color32::from_rgb(0xdd, 0xff, 0xdd) } else { Color32::from_rgb(0xff, 0xee, 0xdd) });
                             painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xff, 0x88, 0x44)), StrokeKind::Inside);
-                            painter.text(pos2(r.min.x - 9.0, r.center().y), Align2::RIGHT_CENTER, format!("{}.", roman(n + 1)), FontId::monospace(12.0), WHITE);
+                            painter.text(pos2(r.min.x - 9.0, r.center().y), Align2::RIGHT_CENTER, format!("{}.", roman(n + 1)), FontId::monospace(12.0), th.conn_text);
                             let font = FontId::monospace(12.0);
                             let shadow = Color32::from_rgb(0x44, 0x44, 0x44);
                             let at = pos2(r.min.x + 9.0, r.center().y);
                             painter.text(at + vec2(1.0, 1.0), Align2::LEFT_CENTER, port, font.clone(), shadow);
-                            painter.text(at, Align2::LEFT_CENTER, port, font, WHITE);
+                            painter.text(at, Align2::LEFT_CENTER, port, font, th.conn_text);
                             let state = if on { "ON" } else { "OFF" };
                             let color = if on { Color32::from_rgb(0x44, 0xaa, 0x44) } else { Color32::from_rgb(0xaa, 0x44, 0x44) };
                             let at = pos2(r.max.x - 9.0, r.center().y);
@@ -403,7 +477,7 @@ impl App {
                 let cx = pos.x + 211.0;
                 ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("midi_pointer"))).add(egui::Shape::convex_polygon(
                     vec![pos2(cx - 6.0, pos.y - 1.0), pos2(cx + 6.0, pos.y - 1.0), pos2(cx, pos.y + 9.0)],
-                    Color32::from_rgb(0x22, 0x22, 0x22),
+                    th.pointer,
                     Stroke::NONE,
                 ));
                 if let Some((list, port)) = toggle {
@@ -671,18 +745,25 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Highlighted notes:").size(14.0));
                         let cur = if cfg.highlight_scale_notes.is_empty() { "No highlighted notes".to_string() } else { cfg.highlight_scale_notes.clone() };
-                        egui::ComboBox::from_id_salt("hl_scale").selected_text(RichText::new(cur).size(13.0)).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut cfg.highlight_scale_notes, String::new(), "No highlighted notes");
-                            for (n, _) in crate::piano::SCALES {
-                                ui.selectable_value(&mut cfg.highlight_scale_notes, n.to_string(), *n);
-                            }
-                        });
+                        let mut items: Vec<&str> = vec!["No highlighted notes"];
+                        items.extend(crate::piano::SCALES.iter().map(|(n, _)| *n));
+                        if let Some(i) = dropdown(ui, "hl_scale", 170.0, 13.0, &cur, &items) {
+                            cfg.highlight_scale_notes = if i == 0 { String::new() } else { items[i].to_string() };
+                        }
                     });
                     ui.add_space(6.0);
                     ui.label(RichText::new(t("Misc")).size(16.0).underline());
                     web_checkbox(ui, &mut cfg.force_dark_bg, &names.6, 14.0);
                     web_checkbox(ui, &mut cfg.hide_cursors, &names.7, 14.0);
                     web_checkbox(ui, &mut cfg.hide_bots, &names.8, 14.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Theme:").size(14.0));
+                        let cur = crate::theme::ThemeId::from_key(&cfg.theme);
+                        let labels: Vec<&str> = crate::theme::ThemeId::ALL.iter().map(|t| t.label()).collect();
+                        if let Some(i) = dropdown(ui, "theme", 150.0, 13.0, cur.label(), &labels) {
+                            cfg.theme = crate::theme::ThemeId::ALL[i].key().to_string();
+                        }
+                    });
                     ui.add_space(14.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if yellow_button(ui, &names.9) {
@@ -711,14 +792,10 @@ impl App {
                 let mut apply = false;
                 let apply_l = self.i18n.t("APPLY");
                 if modal(ctx, "lang", 320.0, |ui| {
-                    egui::ComboBox::from_id_salt("lang_combo")
-                        .width(300.0)
-                        .selected_text(RichText::new(LANGS[*sel].1).size(16.0))
-                        .show_ui(ui, |ui| {
-                            for (i, (_, n)) in LANGS.iter().enumerate() {
-                                ui.selectable_value(sel, i, *n);
-                            }
-                        });
+                    let names: Vec<&str> = LANGS.iter().map(|(_, n)| *n).collect();
+                    if let Some(i) = dropdown(ui, "lang_combo", 300.0, 16.0, LANGS[*sel].1, &names) {
+                        *sel = i;
+                    }
                     ui.add_space(20.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if yellow_button(ui, &apply_l) {

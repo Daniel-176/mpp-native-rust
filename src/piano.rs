@@ -1,3 +1,4 @@
+use crate::theme::CanvasStyle;
 use eframe::egui::{pos2, vec2, ColorImage, Key, Modifiers, Pos2, Rect};
 
 pub struct KeyDef {
@@ -95,6 +96,8 @@ pub struct Geom {
     pub black_blip: (f32, f32, f32, f32),
     /// key rects, device px relative to the canvas
     pub rects: Vec<Rect>,
+    /// flat (mppnet-experimental) canvas: different black key / blip sizes and a `h + 1` blip pitch
+    pub flat: bool,
 }
 
 impl Geom {
@@ -111,7 +114,8 @@ impl Geom {
 ///
 /// CSS: `#piano { width: 95%; padding-left: 1%; margin: auto }` (content-box) and the renderer sets
 /// `height = floor(width * 0.2)` and `margin-top = floor(innerHeight / 2 - height / 2)`.
-pub fn geometry(keys: &[KeyDef], screen: Rect, ppp: f32) -> Geom {
+pub fn geometry(keys: &[KeyDef], screen: Rect, ppp: f32, style: CanvasStyle) -> Geom {
+    let flat = style == CanvasStyle::Flat;
     let (sw, sh) = (screen.width(), screen.height());
     // clientWidth (integer) - paddingLeft - paddingRight
     let client = (sw * 0.96).round();
@@ -127,17 +131,28 @@ pub fn geometry(keys: &[KeyDef], screen: Rect, ppp: f32) -> Geom {
     }
     let ww = (width / 52.0).floor();
     let wh = (height * 0.9).floor();
-    let bw = (ww * 0.75).floor();
     let bh = (height * 0.5).floor();
+    let (bw, white_blip, black_blip);
+    if flat {
+        // mppnet-experimental renderer.ts resize()
+        bw = (ww * 0.75).floor() - 1.0;
+        let wbw = (ww - 3.0).floor();
+        let wbh = (wbw * 0.7).floor();
+        white_blip = (((ww - wbw) / 2.0).floor(), (wh - wbh - 1.0).floor(), wbw, wbh);
+        let bbw = (bw - 2.0).floor();
+        let bbh = (bbw * 0.7).floor();
+        black_blip = (((bw - bbw) / 2.0).floor(), (bh - bbh - 1.0).floor(), bbw, bbh);
+    } else {
+        bw = (ww * 0.75).floor();
+        let wbw = (ww * 0.7).floor();
+        let wbh = (wbw * 0.8).floor();
+        white_blip = (((ww - wbw) / 2.0).floor(), (wh - wbh * 1.2).floor(), wbw, wbh);
+        let bbw = (bw * 0.7).floor();
+        let bbh = (bbw * 0.8).floor();
+        black_blip = (((bw - bbw) / 2.0).floor(), (bh - bbh * 1.2).floor(), bbw, bbh);
+    }
     let boff = (ww - bw / 2.0).floor();
     let km = (wh * 0.015).floor();
-
-    let wbw = (ww * 0.7).floor();
-    let wbh = (wbw * 0.8).floor();
-    let white_blip = ((((ww - wbw) / 2.0).floor()), (wh - wbh * 1.2).floor(), wbw, wbh);
-    let bbw = (bw * 0.7).floor();
-    let bbh = (bbw * 0.8).floor();
-    let black_blip = ((((bw - bbw) / 2.0).floor()), (bh - bbh * 1.2).floor(), bbw, bbh);
 
     let rects = keys
         .iter()
@@ -165,6 +180,7 @@ pub fn geometry(keys: &[KeyDef], screen: Rect, ppp: f32) -> Geom {
         white_blip,
         black_blip,
         rects,
+        flat,
     }
 }
 
@@ -295,16 +311,26 @@ mod tests {
     #[test]
     fn geometry_1080p_matches_canvas_math() {
         let k = build_keys();
-        let g = geometry(&k, Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), 1.0);
+        let g = geometry(&k, Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), 1.0, CanvasStyle::Gradient);
         assert_eq!((g.ww, g.wh, g.bw, g.bh, g.km), (35.0, 327.0, 26.0, 182.0, 4.0));
         assert_eq!(g.canvas.min, pos2(58.0, 358.0));
         // the first black key sits half a key-width left of the white-key boundary
         assert_eq!(g.rects[1].min.x, g.boff);
     }
     #[test]
+    fn flat_geometry_matches_experimental_renderer() {
+        let k = build_keys();
+        let g = geometry(&k, Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), 1.0, CanvasStyle::Flat);
+        // ww 35 -> blackKeyWidth floor(35*.75)-1 = 25, offset floor(35 - 12.5) = 22
+        assert_eq!((g.ww, g.bw, g.boff), (35.0, 25.0, 22.0));
+        // white blip: 32 wide, floor(32*.7) = 22 high, y = wh - 22 - 1
+        assert_eq!(g.white_blip, (1.0, 304.0, 32.0, 22.0));
+        assert_eq!(g.black_blip.2, 23.0);
+    }
+    #[test]
     fn hit_prefers_black_and_gives_velocity() {
         let k = build_keys();
-        let g = geometry(&k, Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), 1.0);
+        let g = geometry(&k, Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)), 1.0, CanvasStyle::Gradient);
         let (i, v) = hit(&k, &g, g.pt(g.boff + 5.0, 10.0)).unwrap();
         assert_eq!(k[i].name, "as-1");
         assert!(v > 0.12 && v < 0.2);

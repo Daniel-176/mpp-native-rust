@@ -140,6 +140,8 @@ pub struct App {
     pub dropdown: bool,
     pub dropdown_scroll: f32,
     pub popup: Popup,
+    /// the font set currently installed: true = bundled DejaVu Sans (NextFrontend)
+    pub fonts_dejavu: bool,
     pub dialog: Option<Dialog>,
     pub menu: Option<(String, Pos2)>,
     pub notifs: Vec<Notif>,
@@ -184,7 +186,7 @@ pub struct App {
 }
 
 /// CSS: `font: 20pt verdana, "DejaVu Sans", sans-serif` (+ bold weights for status, chat names, titles).
-fn load_fonts(ctx: &egui::Context) {
+pub fn load_fonts(ctx: &egui::Context, dejavu_first: bool) {
     let mut fonts = egui::FontDefinitions::default();
     let pairs: [(&str, &str); 9] = [
         ("C:\\Windows\\Fonts\\verdana.ttf", "C:\\Windows\\Fonts\\verdanab.ttf"),
@@ -219,7 +221,19 @@ fn load_fonts(ctx: &egui::Context) {
     ];
     let mut bold_names: Vec<String> = vec![];
     let mut found = false;
+    // NextFrontend (mppnet-experimental screen.css): `font-family: 'DejaVu Sans'` only, no Verdana. The font is bundled,
+    // so it also works where DejaVu isn't installed.
+    if dejavu_first {
+        fonts.font_data.insert("main".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/DejaVuSans.ttf"))));
+        fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "main".into());
+        fonts.font_data.insert("main-bold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf"))));
+        bold_names.push("main-bold".into());
+        found = true;
+    }
     for (r, b) in pairs {
+        if found {
+            break;
+        }
         if let Ok(bytes) = std::fs::read(r) {
             crate::logi!("font: using {r}");
             fonts.font_data.insert("main".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
@@ -280,7 +294,7 @@ pub fn darken(c: Color32, n: u8) -> Color32 {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         let ctx = &cc.egui_ctx;
-        load_fonts(ctx);
+        load_fonts(ctx, false);
         let mut v = egui::Visuals::dark();
         v.override_text_color = None;
         ctx.set_visuals(v);
@@ -408,6 +422,7 @@ impl App {
             dropdown: false,
             dropdown_scroll: 0.0,
             popup: Popup::None,
+            fonts_dejavu: false,
             dialog: None,
             menu: None,
             notifs: vec![],

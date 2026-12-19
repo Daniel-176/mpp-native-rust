@@ -12,6 +12,7 @@ mod net;
 mod overlays;
 mod piano;
 mod twemoji;
+mod theme;
 mod ui;
 
 fn main() -> eframe::Result<()> {

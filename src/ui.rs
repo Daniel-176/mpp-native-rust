@@ -2,6 +2,7 @@ use crate::app::*;
 use crate::model::*;
 use crate::net::Out;
 use crate::piano;
+use crate::theme::{CanvasStyle, Theme, ThemeId};
 use crate::twemoji;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
@@ -94,17 +95,17 @@ fn vgrad(p: &Painter, rect: Rect, stops: &[(f32, Color32)]) {
     p.add(egui::Shape::mesh(mesh));
 }
 
-fn ugly_button(ui: &Ui, p: &Painter, rect: Rect, id: &str, label: &str, stuck: bool) -> bool {
+fn ugly_button(ui: &Ui, p: &Painter, th: &Theme, rect: Rect, id: &str, label: &str, stuck: bool) -> bool {
     let resp = ui.interact(rect, Id::new(("btn", id)), Sense::click());
     let bg = if stuck {
-        rgba(204, 187, 170, 90)
+        th.btn_stuck
     } else if resp.hovered() {
-        Color32::from_rgb(0x22, 0x22, 0x22)
+        th.btn_hover
     } else {
-        Color32::from_rgb(0x11, 0x11, 0x11)
+        th.btn_fill
     };
-    p.rect_filled(rect, 2.0, bg);
-    p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(0x44, 0x44, 0x44)), StrokeKind::Inside);
+    p.rect_filled(rect, th.btn_radius, bg);
+    p.rect_stroke(rect, th.btn_radius, Stroke::new(1.0_f32, th.btn_stroke), StrokeKind::Inside);
     shadow_text(p, pos2(rect.min.x + 6.0, rect.center().y), Align2::LEFT_CENTER, label, 12.0, WHITE);
     resp.clicked()
 }
@@ -253,6 +254,12 @@ impl App {
         radial(&p, screen, self.bg_cur.0, self.bg_cur.1);
         self.images.poll(ctx);
 
+        let th = ThemeId::from_key(&self.cfg.theme).theme();
+        th.publish(ctx);
+        if self.fonts_dejavu != th.dejavu_font {
+            load_fonts(ctx, th.dejavu_font);
+            self.fonts_dejavu = th.dejavu_font;
+        }
         let blocked = self.dialog.is_some();
         let chat_enabled = self.channel.as_ref().map(|c| c.chat_enabled()).unwrap_or(true);
 
@@ -466,22 +473,34 @@ impl App {
 
         // ---------- piano (port of CanvasRenderer.redraw) ----------
         let ppp = ctx.pixels_per_point();
-        let g = piano::geometry(&self.keys, screen, ppp);
+        let g = piano::geometry(&self.keys, screen, ppp, th.canvas);
         if !self.cfg.hide_piano {
             let now = std::time::Instant::now();
-            // prerenderKeys(): one texel per device pixel, rebuilt only when the key size changes
-            let sig = (g.ww as i32, g.wh as i32, g.bw as i32, g.bh as i32);
-            if self.piano_tex.as_ref().map(|t| t.0) != Some(sig) {
-                let (wi, bi) = piano::key_images(sig.0 as usize, sig.1 as usize, sig.2 as usize, sig.3 as usize);
-                self.piano_tex = Some((
-                    sig,
-                    ctx.load_texture("piano-white", wi, egui::TextureOptions::NEAREST),
-                    ctx.load_texture("piano-black", bi, egui::TextureOptions::NEAREST),
-                ));
-            }
-            let (white_tex, black_tex) = {
+            let flat = th.canvas == CanvasStyle::Flat;
+            // prerenderKeys(): one texel per device pixel, rebuilt only when the key size changes (gradient canvas only)
+            let (white_tex, black_tex) = if flat {
+                (egui::TextureId::Managed(0), egui::TextureId::Managed(0))
+            } else {
+                let sig = (g.ww as i32, g.wh as i32, g.bw as i32, g.bh as i32);
+                if self.piano_tex.as_ref().map(|t| t.0) != Some(sig) {
+                    let (wi, bi) = piano::key_images(sig.0 as usize, sig.1 as usize, sig.2 as usize, sig.3 as usize);
+                    self.piano_tex = Some((
+                        sig,
+                        ctx.load_texture("piano-white", wi, egui::TextureOptions::NEAREST),
+                        ctx.load_texture("piano-black", bi, egui::TextureOptions::NEAREST),
+                    ));
+                }
                 let t = self.piano_tex.as_ref().unwrap();
                 (t.1.id(), t.2.id())
+            };
+            // mppnet-experimental renderer.color: the room colour (default #ecfaed); white keys are that +0x33 per channel
+            let flat_white = {
+                let base = match (&self.channel, self.cfg.force_dark_bg) {
+                    (Some(c), false) => c.settings.get("color").and_then(|x| x.as_str()).map(parse_color),
+                    _ => None,
+                }
+                .unwrap_or(Color32::from_rgb(0xec, 0xfa, 0xed));
+                Color32::from_rgb(base.r().saturating_add(0x33), base.g().saturating_add(0x33), base.b().saturating_add(0x33))
             };
             // key.loaded / key.timeLoaded
             for (i, k) in self.keys.iter().enumerate() {
@@ -539,13 +558,21 @@ impl App {
                     let r = g.rects[i];
                     let (kx, ky) = (r.min.x, r.min.y + yoff);
                     let key_rect = Rect::from_min_max(g.pt(kx, ky), g.pt(kx + r.width(), ky + r.height()));
-                    let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
-                    clip.image(
-                        if k.sharp { black_tex } else { white_tex },
-                        key_rect,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        tint,
-                    );
+                    if flat {
+                        // fillRect(x, y, sharp ? blackKeyWidth : whiteKeyWidth - 1, ...)
+                        let w = if k.sharp { r.width() } else { r.width() - 1.0 };
+                        let fr = Rect::from_min_max(g.pt(kx, ky), g.pt(kx + w, ky + r.height()));
+                        let col = if k.sharp { Color32::from_rgb(0x22, 0x22, 0x22) } else { flat_white };
+                        clip.rect_filled(fr, 0.0, col.gamma_multiply(alpha));
+                    } else {
+                        let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
+                        clip.image(
+                            if k.sharp { black_tex } else { white_tex },
+                            key_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            tint,
+                        );
+                    }
 
                     if self.cfg.show_piano_notes {
                         let kw = if k.sharp { g.bw } else { g.ww };
@@ -577,10 +604,10 @@ impl App {
                     for (t, c) in &ks.blips {
                         let age = now.duration_since(*t).as_secs_f32();
                         if age < 1.0 {
-                            let a = alpha - age * alpha;
+                            let a = if flat { (alpha - age).max(0.0) } else { alpha - age * alpha };
                             clip.rect_filled(Rect::from_min_max(g.pt(bx, yy), g.pt(bx + bwid, yy + bhgt)), 0.0, c.gamma_multiply(a));
                         }
-                        yy -= (bhgt * 1.1).floor();
+                        yy -= if flat { bhgt + 1.0 } else { (bhgt * 1.1).floor() };
                     }
                 }
             }
@@ -633,7 +660,7 @@ impl App {
         let mut x = 6.0;
         let mut y = 6.0;
         // `#names { width: calc(100% - 110px) }` starting at x=4, boxes carry a 2px margin
-        let max_x = w - 108.0;
+        let max_x = w * th.names_frac - th.names_minus + 2.0;
         let mut menu_open: Option<(String, egui::Pos2)> = None;
         let crown_owner = self
             .channel
@@ -736,7 +763,7 @@ impl App {
         }
         let rules = Rect::from_center_size(pos2(w - 26.0, 46.0), vec2(40.0, 20.0));
         let rtxt = self.tr("Rules");
-        if ugly_button(ui, &p, rules, "rules", &rtxt, false) {
+        if ugly_button(ui, &p, &th, rules, "rules", &rtxt, false) {
             ctx.open_url(egui::OpenUrl::new_tab("https://docs.google.com/document/d/1wQvGwQdaI8PuEjSWxKDDThVIoAlCYIxQOyfyi4o6HcM/edit?usp=sharing"));
         }
 
@@ -761,9 +788,9 @@ impl App {
                 egui::TextEdit::singleline(&mut self.chat_input)
                     .id(id)
                     .frame(false)
-                    .font(FontId::proportional(12.0))
+                    .font(FontId::proportional(13.0))
                     .text_color(WHITE)
-                    .hint_text(egui::RichText::new(hint).color(Color32::from_rgb(0xcc, 0xcc, 0xcc)).size(12.0))
+                    .hint_text(egui::RichText::new(hint).color(Color32::from_rgb(0xcc, 0xcc, 0xcc)).size(13.0))
                     .char_limit(512)
                     .desired_width(input_rect.width() - 6.0)
                     .vertical_align(egui::Align::Center),
@@ -776,13 +803,13 @@ impl App {
 
         // ---------- bottom bar ----------
         let by = h - 63.0;
-        p.rect_filled(Rect::from_min_max(pos2(0.0, by), pos2(w, h - 3.0)), 0.0, self.bg_cur.1);
+        p.rect_filled(Rect::from_min_max(pos2(0.0, by), pos2(w, h - 3.0)), 0.0, th.bottom_bg.unwrap_or(self.bg_cur.1));
         // room selector
         let room_r = Rect::from_min_size(pos2(24.0, by + 4.0), vec2(252.0, 24.0));
-        p.rect_filled(room_r, 0.0, Color32::from_rgb(0x44, 0x44, 0x44));
-        p.rect_stroke(room_r, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xcc, 0xcc, 0xcc)), StrokeKind::Inside);
+        p.rect_filled(room_r, 0.0, th.room_fill);
+        p.rect_stroke(room_r, 0.0, Stroke::new(1.0_f32, th.room_stroke), StrokeKind::Inside);
         let exp = Rect::from_min_max(pos2(room_r.max.x - 25.0, room_r.min.y + 1.0), pos2(room_r.max.x - 1.0, room_r.max.y - 1.0));
-        p.rect_filled(exp, 0.0, Color32::from_rgb(0x77, 0x77, 0x77));
+        p.rect_filled(exp, 0.0, th.room_expand);
         p.image(self.assets.arrow.id(), Rect::from_min_size(pos2(exp.min.x + 4.0, exp.min.y), vec2(16.0, 16.0)), tex_r, WHITE);
         let (room_name, room_col) = match &self.channel {
             Some(c) => (
@@ -790,7 +817,7 @@ impl App {
                 if c.flag("lobby") {
                     Color32::from_rgb(0xee, 0xff, 0xbb)
                 } else if !c.settings.get("visible").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    Color32::from_rgb(0x88, 0xcc, 0xff)
+                    th.room_hidden
                 } else {
                     WHITE
                 },
@@ -864,16 +891,16 @@ impl App {
         let mut bx = 300.0;
         let mut clicked: Option<&str> = None;
         for col in btns.chunks(2) {
-            let cw = col.iter().map(|(_, l)| text_w(&p, l, 12.0)).fold(0.0, f32::max) + 12.0 + 12.0;
+            let cw = th.btn_fixed_width.unwrap_or_else(|| col.iter().map(|(_, l)| text_w(&p, l, 12.0)).fold(0.0, f32::max) + 12.0 + 12.0);
             for (row, (id, label)) in col.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(bx, by + 4.0 + row as f32 * 26.0), vec2(cw, 24.0));
+                let r = Rect::from_min_size(pos2(bx, by + 4.0 + row as f32 * th.btn_row_pitch), vec2(cw, 24.0));
                 self.btn_rects.insert(id.to_string(), r);
                 let stuck = (*id == "sound" && self.popup == Popup::Sound) || (*id == "midi" && self.popup == Popup::Midi);
-                if ugly_button(ui, &p, r, id, label, stuck) && !blocked {
+                if ugly_button(ui, &p, &th, r, id, label, stuck) && !blocked {
                     clicked = Some(*id);
                 }
             }
-            bx += cw + 2.0;
+            bx += cw + th.btn_col_gap;
         }
         if let Some(id) = clicked {
             self.on_button(id);
@@ -917,7 +944,7 @@ impl App {
             let max_h = h - 65.0;
             let list_h = (rows as f32 * 20.0 + 2.0).min(max_h);
             let list = Rect::from_min_max(pos2(room_r.min.x - 1.0, room_r.min.y - list_h), pos2(room_r.max.x + 1.0, room_r.min.y));
-            p.rect_filled(list, 0.0, Color32::from_rgb(0x44, 0x44, 0x44));
+            p.rect_filled(list, 0.0, th.dd_fill);
             let lp = p.with_clip_rect(list);
             if ctx.input(|i| i.pointer.hover_pos()).map(|q| list.contains(q)).unwrap_or(false) {
                 let d = ctx.input(|i| i.smooth_scroll_delta.y);
@@ -933,12 +960,12 @@ impl App {
                 }
                 let resp = ui.interact(r.intersect(list), Id::new(("room_row", &c.id)), Sense::click());
                 if resp.hovered() {
-                    lp.rect_filled(r, 0.0, Color32::from_rgb(0x66, 0x66, 0x66));
+                    lp.rect_filled(r, 0.0, th.dd_hover);
                 }
                 let col = if c.flag("lobby") {
                     Color32::from_rgb(0xee, 0xff, 0xbb)
                 } else if !c.settings.get("visible").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    Color32::from_rgb(0x88, 0xcc, 0xff)
+                    th.room_hidden
                 } else {
                     WHITE
                 };
@@ -957,12 +984,12 @@ impl App {
             }
             let nr = Rect::from_min_size(pos2(list.min.x, list.min.y + 1.0), vec2(list.width(), 20.0));
             let nresp = ui.interact(nr, Id::new("room_new"), Sense::click());
-            lp.rect_filled(nr, 0.0, if nresp.hovered() { Color32::from_rgb(0x33, 0x33, 0x33) } else { Color32::from_rgb(0x11, 0x11, 0x11) });
+            lp.rect_filled(nr, 0.0, if nresp.hovered() { th.dd_new_hover } else { th.dd_new });
             lp.text(pos2(nr.min.x + 6.0, nr.center().y), Align2::LEFT_CENTER, self.tr("New Room..."), FontId::proportional(12.0), WHITE);
             if nresp.clicked() {
                 new_room = true;
             }
-            p.rect_stroke(list, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xcc, 0xcc, 0xcc)), StrokeKind::Inside);
+            p.rect_stroke(list, 0.0, Stroke::new(1.0_f32, th.dd_border), StrokeKind::Inside);
             if let Some((id, set)) = join {
                 self.set_channel(&id, set);
                 self.dropdown = false;
@@ -996,20 +1023,21 @@ impl App {
                 let pos = pos2(cx / 100.0 * w - 2.0, cy / 100.0 * h - 2.0);
                 p.image(
                     self.assets.cursor.id(),
-                    Rect::from_min_size(pos, vec2(18.0, 24.0)),
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(18.0 / 23.0, 24.0 / 30.0)),
+                    Rect::from_min_size(pos, vec2(th.cursor_w, 24.0)),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(th.cursor_w / 23.0, 24.0 / 30.0)),
                     WHITE,
                 );
-                let mut lx = pos.x + 18.0;
-                let ly = pos.y + 12.0;
+                let tag = if th.cursor_tags { pt.tag.as_ref() } else { None };
+                let mut lx = pos.x + th.cursor_label_off.0;
+                let ly = pos.y + th.cursor_label_off.1;
                 let mut label_w = text_w(&p, &pt.name, 10.0) + 6.0;
-                if let Some((t, _)) = &pt.tag {
+                if let Some((t, _)) = tag {
                     label_w += text_w(&p, t, 10.0) + 8.0 + 5.0;
                 }
-                let r = Rect::from_min_size(pos2(lx, ly), vec2(label_w + 2.0, 15.0));
-                p.rect_filled(r, 2.0, pt.color);
+                let r = Rect::from_min_size(pos2(lx, ly), vec2(label_w + 2.0, th.cursor_label_h));
+                p.rect_filled(r, 2.0, th.cursor_label_bg.unwrap_or(pt.color));
                 lx += 4.0;
-                if let Some((t, c)) = &pt.tag {
+                if let Some((t, c)) = tag {
                     let tw = text_w(&p, t, 10.0) + 8.0;
                     let br = Rect::from_min_size(pos2(lx - 2.0, r.center().y - 6.0), vec2(tw, 12.0));
                     p.rect_filled(br, 4.0, *c);

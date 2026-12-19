@@ -28,6 +28,8 @@ pub struct Config {
     pub hide_cursors: bool,
     pub hide_bots: bool,
     pub force_dark_bg: bool,
+    /// ThemeId::key(); native-only, kept in config.json
+    pub theme: String,
     pub midi_input: Option<String>,
     pub midi_output: Option<String>,
     pub piano_mutes: Vec<String>,
@@ -73,6 +75,7 @@ impl Default for Config {
             hide_cursors: false,
             hide_bots: false,
             force_dark_bg: false,
+            theme: "frontend".into(),
             midi_input: None,
             midi_output: None,
             piano_mutes: vec![],
