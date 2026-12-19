@@ -431,6 +431,9 @@ impl App {
                     continue;
                 }
                 let resp = ui.interact(br, Id::new(("reply", i)), Sense::click());
+                if resp.is_pointer_button_down_on() {
+                    self.reply_press = true;
+                }
                 if alpha > 0.15 {
                     chat_p.rect_filled(br, 2.0, rgba(0x11, 0x11, 0x11, (alpha * 255.0) as u8));
                     chat_p.rect_stroke(br, 2.0, Stroke::new(1.0_f32, rgba(0x44, 0x44, 0x44, (alpha * 255.0) as u8)), StrokeKind::Inside);
@@ -676,10 +679,11 @@ impl App {
         for pt in ordered.iter().filter(|q| !(self.cfg.hide_bots && q.is_bot())) {
             let muted = self.muted_notes.contains(&pt.uid) || self.muted_chat.contains(&pt.uid);
             let mut badges: Vec<(String, Color32)> = vec![];
-            if pt.vanished {
+            // BOT/ADMIN tags, VANISH and AFK didn't exist in the 2016 client (GoldenDays)
+            if pt.vanished && th.cursor_tags {
                 badges.push(("VANISH".into(), Color32::from_rgb(0x00, 0xff, 0xcc)));
             }
-            if let Some(t) = &pt.tag {
+            if let (Some(t), true) = (&pt.tag, th.cursor_tags) {
                 badges.push(t.clone());
             }
             let mut content: f32 = text_w(&p, &pt.name, 12.0);
@@ -687,7 +691,7 @@ impl App {
             for (t, _) in &badges {
                 bw_total += text_w(&p, t, 10.0) + 8.0 + 5.0;
             }
-            let afk_w = if pt.afk { text_w(&p, "AFK", 10.0) + 8.0 + 5.0 } else { 0.0 };
+            let afk_w = if pt.afk && th.cursor_tags { text_w(&p, "AFK", 10.0) + 8.0 + 5.0 } else { 0.0 };
             content += bw_total + afk_w;
             let bw = content.max(50.0) + 8.0;
             if x + bw > max_x && x > 6.0 {
@@ -712,7 +716,7 @@ impl App {
             }
             let name_col = if muted { Color32::from_rgb(0xff, 0x88, 0x88) } else { WHITE };
             let nm = shadow_text(&p, pos2(cx, r.center().y), Align2::LEFT_CENTER, &pt.name, 12.0, name_col);
-            if pt.afk {
+            if pt.afk && th.cursor_tags {
                 let tw = text_w(&p, "AFK", 10.0) + 8.0;
                 let br = Rect::from_min_size(pos2(nm.max.x + 5.0, r.center().y - 7.5), vec2(tw, 15.0));
                 p.rect_filled(br, 2.0, rgba(0, 0, 0, 64));
@@ -770,7 +774,7 @@ impl App {
         // ---------- chat input ----------
         if !self.cfg.hide_chat && chat_enabled {
             let id = Id::new("chat_input");
-            if self.focus_chat && !blocked {
+            if (self.focus_chat || self.reply_press) && !blocked {
                 ctx.memory_mut(|m| m.request_focus(id));
                 self.focus_chat = false;
             }
@@ -795,7 +799,11 @@ impl App {
                     .desired_width(input_rect.width() - 6.0)
                     .vertical_align(egui::Align::Center),
             );
-            self.chatting = resp.has_focus();
+            // the press that starts on a reply button surrenders the input's focus in the same frame; stay in chat mode
+            self.chatting = resp.has_focus() || self.reply_press;
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                self.reply_press = false;
+            }
             if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.send_chat();
             }
@@ -834,9 +842,16 @@ impl App {
         );
         let room_resp = ui.interact(room_r, Id::new("room_box"), Sense::click());
         if room_resp.clicked() && !blocked {
-            self.dropdown = !self.dropdown;
-            self.dropdown_scroll = 0.0;
-            self.net.send(json!({"m": if self.dropdown {"+ls"} else {"-ls"}}));
+            if th.room_list_modal {
+                // mppnet-experimental: the room box opens the `#room-list` modal instead of a drop-down
+                self.dropdown = false;
+                self.dialog = Some(Dialog::RoomList);
+                self.net.send(json!({"m": "+ls"}));
+            } else {
+                self.dropdown = !self.dropdown;
+                self.dropdown_scroll = 0.0;
+                self.net.send(json!({"m": if self.dropdown {"+ls"} else {"-ls"}}));
+            }
         }
 
         // status

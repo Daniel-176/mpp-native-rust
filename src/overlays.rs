@@ -64,9 +64,25 @@ fn dlg_height(id: &str) -> f32 {
 
 const DLG_PAD: &str = "dlg_pad";
 
+/// `#modal .bg`: translucent backdrop over the whole window (blurred first when the theme asks for it). True if clicked.
+fn backdrop(ctx: &Context, id: &str) -> bool {
+    let screen = ctx.screen_rect();
+    let th = Theme::current(ctx);
+    let mut clicked = false;
+    Area::new(Id::new((id, "bg"))).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+        if th.modal_blur {
+            ui.painter().add(crate::blur::shape(ctx, r));
+        }
+        ui.painter().rect_filled(r, 0.0, th.modal_bg);
+        clicked = resp.clicked();
+    });
+    clicked
+}
+
 /// CSS `text-shadow: <shadow> 1px 1px` is inherited by every label inside a dialog or notification. egui labels have no
 /// shadow, so put an offset copy of each text shape drawn in `text` colour (inputs and buttons use other colours) under it.
-fn add_text_shadows(ctx: &Context, layer: egui::LayerId, from: usize, text: Color32, shadow: Color32) {
+fn add_text_shadows(ctx: &Context, layer: egui::LayerId, from: usize, texts: &[Color32], shadow: Color32) {
     ctx.graphics_mut(|g| {
         let list = g.entry(layer);
         let end = list.next_idx().0;
@@ -76,7 +92,7 @@ fn add_text_shadows(ctx: &Context, layer: egui::LayerId, from: usize, text: Colo
                 if let egui::Shape::Text(t) = &orig {
                     let section = t.galley.job.sections.first().map(|s| s.format.color).unwrap_or(t.fallback_color);
                     let section = if section == Color32::PLACEHOLDER { t.fallback_color } else { section };
-                    if t.override_text_color.unwrap_or(section) == text {
+                    if texts.contains(&t.override_text_color.unwrap_or(section)) {
                         let mut s = t.clone();
                         s.pos += vec2(1.0, 1.0);
                         s.override_text_color = Some(shadow);
@@ -90,16 +106,178 @@ fn add_text_shadows(ctx: &Context, layer: egui::LayerId, from: usize, text: Colo
     });
 }
 
+enum RoomAction {
+    None,
+    Close,
+    Join(String),
+    New,
+}
+
+/// mppnet-experimental `#room-list` (screen.css + rooms.ts): a 520x560 dialog with a sort row, the rooms (green
+/// background from 3 players up, gold marker on the most popular one) and a Close bar. Bot counts come from a
+/// server-specific HTTP API in the web client and are not shown here.
+fn room_list_modal(ctx: &Context, th: &Theme, channels: &[ChannelInfo], icons: (egui::TextureId, egui::TextureId), sort: &mut String) -> RoomAction {
+    let screen = ctx.screen_rect();
+    let mut action = RoomAction::None;
+    if backdrop(ctx, "roomlist") || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = RoomAction::Close;
+    }
+    // `#room-list { left: 220px }` on top of `.dialog { margin-left: -200px }`; `margin-top: -280px`
+    let min = pos2(20.0, screen.center().y - 280.0);
+    let (hi, white) = (Color32::from_rgb(0xdd, 0xdd, 0xdd), Color32::WHITE);
+    Area::new(Id::new("roomlist_dlg")).order(Order::Tooltip).fixed_pos(min).show(ctx, |ui| {
+        let (layer, shadow_from) = (ui.layer_id(), ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0));
+        Frame::new()
+            .fill(th.dialog_fill)
+            .stroke(Stroke::new(1.0_f32, th.dialog_stroke))
+            .corner_radius(8.0)
+            .inner_margin(Margin::same(10))
+            .shadow(Shadow { offset: [0, 4], blur: 24, spread: 0, color: Color32::from_black_alpha(153) })
+            .show(ui, |ui| {
+                ui.set_width(520.0);
+                ui.set_height(560.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let painter = ui.painter().clone();
+
+                // `#room-list > p`
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("ROOMS").size(15.0).color(hi));
+                });
+                ui.add_space(6.0);
+
+                // `.room-sort-row`
+                // allocate_exact_size advances the layout cursor (allocate_rect doesn't), so the entries start below the row
+                let (row, _) = ui.allocate_exact_size(vec2(520.0, 36.0), Sense::hover());
+                painter.rect_filled(row, 0.0, Color32::from_rgb(0x2a, 0x2a, 0x2a));
+                painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(0x44, 0x44, 0x44)));
+                painter.text(pos2(row.min.x + 10.0, row.center().y), Align2::LEFT_CENTER, "Sort:", FontId::proportional(11.0), Color32::from_rgb(0x99, 0x99, 0x99));
+                let sort_w = text_w(&painter, "Sort:", 11.0);
+                let sel_rect = Rect::from_min_size(pos2(row.min.x + 10.0 + sort_w + 6.0, row.min.y + 6.0), vec2(120.0, 24.0));
+                let modes = ["Popularity", "Name", "Capacity"];
+                let keys = ["popularity", "name", "capacity"];
+                let cur = keys.iter().position(|k| *k == sort.as_str()).unwrap_or(0);
+                // a detached child Ui: `scope_builder` would allocate its (small) rect in the parent and pull the layout
+                // cursor back up into the sort row, so the first room overlapped it
+                {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sel_rect));
+                    let ui = &mut child;
+                    let v = ui.visuals_mut();
+                    v.override_text_color = Some(Color32::from_rgb(0xcc, 0xcc, 0xcc));
+                    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                        w.weak_bg_fill = Color32::from_rgb(0x1e, 0x1e, 0x1e);
+                        w.bg_fill = Color32::from_rgb(0x1e, 0x1e, 0x1e);
+                        w.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x55));
+                        w.corner_radius = egui::CornerRadius::same(4);
+                    }
+                    if let Some(i) = dropdown(ui, "room_sort", 90.0, 11.0, modes[cur], &modes) {
+                        *sort = keys[i].to_string();
+                    }
+                }
+                // `.new`
+                let nw = text_w(&painter, "+ New Room", 11.0) + 24.0;
+                let nr = Rect::from_min_size(pos2(row.max.x - 10.0 - nw, row.center().y - 11.0), vec2(nw, 22.0));
+                let nresp = ui.interact(nr, Id::new("roomlist_new"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                painter.rect_filled(nr, 4.0, if nresp.hovered() { Color32::from_rgb(0x3a, 0x7a, 0x3a) } else { Color32::from_rgb(0x2d, 0x5a, 0x2d) });
+                painter.rect_stroke(nr, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(0x3a, 0x7a, 0x3a)), StrokeKind::Inside);
+                painter.text(nr.center(), Align2::CENTER_CENTER, "+ New Room", FontId::proportional(11.0), Color32::from_rgb(0xaa, 0xff, 0xaa));
+                if nresp.clicked() {
+                    action = RoomAction::New;
+                }
+
+                // `#room-list-entries`
+                let mut rooms: Vec<&ChannelInfo> = channels.iter().collect();
+                match sort.as_str() {
+                    "name" => rooms.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase())),
+                    "capacity" => rooms.sort_by(|a, b| {
+                        let cap = |c: &ChannelInfo| c.count as f64 / c.limit().max(1) as f64;
+                        cap(b).partial_cmp(&cap(a)).unwrap_or(std::cmp::Ordering::Equal)
+                    }),
+                    _ => rooms.sort_by(|a, b| b.count.cmp(&a.count)),
+                }
+                // `mostPopularRoom` (defaults to the lobby until a room has players)
+                let (mut cheez, mut best) = ("lobby", 0);
+                for c in channels {
+                    if c.count > best {
+                        best = c.count;
+                        cheez = c.id.as_str();
+                    }
+                }
+                let last = rooms.len().saturating_sub(1);
+                ScrollArea::vertical().id_salt("roomlist_entries").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, c) in rooms.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let is_cheez = c.id == cheez;
+                        let inline_bg = if c.count >= 10 {
+                            Some(Color32::from_rgb(0x44, 0xaa, 0x44))
+                        } else if c.count >= 5 {
+                            Some(Color32::from_rgb(0x44, 0x99, 0x44))
+                        } else if c.count >= 3 {
+                            Some(Color32::from_rgb(0x44, 0x66, 0x44))
+                        } else {
+                            None
+                        };
+                        let bg = if resp.hovered() {
+                            Some(Color32::from_rgb(0x3a, 0x3a, 0x3a))
+                        } else {
+                            inline_bg.or(if is_cheez { Some(Color32::from_rgb(0x3a, 0x3a, 0x1a)) } else { None })
+                        };
+                        let p = ui.painter();
+                        if let Some(bg) = bg {
+                            p.rect_filled(r, 0.0, bg);
+                        }
+                        if is_cheez {
+                            p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, Color32::from_rgb(0xff, 0xd7, 0x00));
+                        }
+                        if i != last {
+                            p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, Color32::from_white_alpha(10)));
+                        }
+                        let col = if c.flag("lobby") {
+                            Color32::from_rgb(0xee, 0xff, 0xbb)
+                        } else if !c.settings.get("visible").and_then(|v| v.as_bool()).unwrap_or(true) {
+                            th.room_hidden
+                        } else {
+                            white
+                        };
+                        let tx = r.min.x + 10.0 + if is_cheez { 3.0 } else { 0.0 };
+                        shadow_text(p, pos2(tx, r.center().y), Align2::LEFT_CENTER, &format!("{}/{} {}", c.count, c.limit(), c.id), 13.0, col);
+                        let mut ix = r.max.x - 22.0;
+                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                        if !c.chat_enabled() {
+                            p.image(icons.0, Rect::from_min_size(pos2(ix, r.center().y - 6.0), vec2(12.0, 12.0)), uv, WHITE);
+                            ix -= 14.0;
+                        }
+                        if c.flag("crownsolo") {
+                            p.image(icons.1, Rect::from_min_size(pos2(ix, r.center().y - 6.0), vec2(12.0, 12.0)), uv, WHITE);
+                        }
+                        if resp.clicked() {
+                            action = RoomAction::Join(c.id.clone());
+                        }
+                    }
+                });
+
+                // `#room-list-close`
+                let (cr, cresp) = ui.allocate_exact_size(vec2(520.0, 28.0), Sense::click());
+                let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
+                painter.rect_filled(cr, 0.0, if cresp.hovered() { Color32::from_rgb(0x44, 0x44, 0x44) } else { Color32::from_rgb(0x33, 0x33, 0x33) });
+                painter.line_segment([cr.left_top(), cr.right_top()], Stroke::new(1.0_f32, Color32::from_rgb(0x55, 0x55, 0x55)));
+                painter.text(cr.center(), Align2::CENTER_CENTER, "CLOSE", FontId::proportional(13.0), if cresp.hovered() { white } else { Color32::from_rgb(0xcc, 0xcc, 0xcc) });
+                if cresp.clicked() {
+                    action = RoomAction::Close;
+                }
+            });
+        add_text_shadows(ctx, layer, shadow_from, &[th.dialog_text, th.dialog_heading], th.dialog_shadow);
+    });
+    action
+}
+
 /// `.dialog`: 400px wide content box + 10px padding + 1px #555 border, `left: 50%; margin-left: -200px;
 /// margin-top: -height/2`, `overflow: hidden`, on the blue translucent `#modal .bg`. Returns true if the backdrop was clicked.
 fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let screen = ctx.screen_rect();
-    let mut bg_clicked = false;
-    Area::new(Id::new((id, "bg"))).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-        ui.painter().rect_filled(r, 0.0, Theme::current(ctx).modal_bg);
-        bg_clicked = resp.clicked();
-    });
+    let bg_clicked = backdrop(ctx, id);
     let h = dlg_height(id);
     let min = pos2(screen.center().x - 200.0, screen.center().y - h / 2.0);
     Area::new(Id::new((id, "dlg"))).order(Order::Tooltip).fixed_pos(min).show(ctx, |ui| {
@@ -109,7 +287,7 @@ fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) 
             .stroke(Stroke::new(1.0_f32, Theme::current(ctx).dialog_stroke))
             .corner_radius(4.0)
             .inner_margin(Margin::same(10))
-            .shadow(Shadow { offset: [0, 0], blur: 8, spread: 0, color: Color32::BLACK })
+            .shadow(Shadow { offset: [0, 0], blur: Theme::current(ctx).dialog_glow, spread: 0, color: Color32::BLACK })
             .show(ui, |ui| {
                 ui.set_width(400.0);
                 ui.set_height(h);
@@ -134,7 +312,7 @@ fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) 
                 });
             });
         let th = Theme::current(ctx);
-        add_text_shadows(ctx, layer, shadow_from, th.dialog_text, th.dialog_shadow);
+        add_text_shadows(ctx, layer, shadow_from, &[th.dialog_text, th.dialog_heading], th.dialog_shadow);
     });
     bg_clicked
 }
@@ -145,7 +323,8 @@ fn yellow_button(ui: &mut egui::Ui, text: &str) -> bool {
     let pad: Rect = ui.data(|d| d.get_temp(Id::new(DLG_PAD))).unwrap_or_else(|| ui.max_rect());
     let font = FontId::proportional(20.0);
     let painter = ui.painter().clone();
-    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::BLACK);
+    let txt = Theme::current(ui.ctx()).submit_text;
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), txt);
     let (w, h) = (30.0 + galley.size().x + 40.0, 7.0 + galley.size().y + 20.0);
     let rect = Rect::from_min_size(pos2(pad.max.x + 10.0 - w, pad.max.y + 10.0 - h), vec2(w, h));
     let vis = rect.intersect(pad);
@@ -161,7 +340,7 @@ fn yellow_button(ui: &mut egui::Ui, text: &str) -> bool {
     }
     let tp = rect.min + vec2(30.0, 7.0);
     p.galley(tp + vec2(2.0, 2.0), painter.layout_no_wrap(text.to_string(), font, Color32::from_rgba_unmultiplied(0x44, 0x44, 0x44, 150)), Color32::BLACK);
-    p.galley(tp, galley, Color32::BLACK);
+    p.galley(tp, galley, txt);
     resp.clicked()
 }
 
@@ -256,7 +435,7 @@ fn notif_box(ctx: &Context, id: &str, pos: egui::Pos2, pivot: Align2, title: &st
                 add(ui);
             });
         let th = Theme::current(ctx);
-        add_text_shadows(ctx, layer, shadow_from, th.notif_text, th.notif_shadow);
+        add_text_shadows(ctx, layer, shadow_from, &[th.notif_text], th.notif_shadow);
     });
     closed
 }
@@ -733,13 +912,13 @@ impl App {
                 let before = self.cfg.clone();
                 let cfg = &mut self.cfg;
                 if modal(ctx, "client", 380.0, |ui| {
-                    ui.label(RichText::new(t("Chat")).size(16.0).underline());
+                    ui.label(RichText::new(t("Chat")).size(16.0).underline().color(Theme::current(ui.ctx()).dialog_heading));
                     web_checkbox(ui, &mut cfg.show_timestamps, &names.0, 14.0);
                     web_checkbox(ui, &mut cfg.show_ids, &names.1, 14.0);
                     web_checkbox(ui, &mut cfg.no_chat_colors, &names.2, 14.0);
                     web_checkbox(ui, &mut cfg.hide_chat, &names.3, 14.0);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(t("Piano")).size(16.0).underline());
+                    ui.label(RichText::new(t("Piano")).size(16.0).underline().color(Theme::current(ui.ctx()).dialog_heading));
                     web_checkbox(ui, &mut cfg.show_piano_notes, &names.4, 14.0);
                     web_checkbox(ui, &mut cfg.hide_piano, &names.5, 14.0);
                     ui.horizontal(|ui| {
@@ -752,7 +931,7 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(RichText::new(t("Misc")).size(16.0).underline());
+                    ui.label(RichText::new(t("Misc")).size(16.0).underline().color(Theme::current(ui.ctx()).dialog_heading));
                     web_checkbox(ui, &mut cfg.force_dark_bg, &names.6, 14.0);
                     web_checkbox(ui, &mut cfg.hide_cursors, &names.7, 14.0);
                     web_checkbox(ui, &mut cfg.hide_bots, &names.8, 14.0);
@@ -773,19 +952,42 @@ impl App {
                 }) {
                     ok = true;
                 }
-                if before.force_dark_bg != self.cfg.force_dark_bg {
-                    self.bg_target = match (&self.channel, self.cfg.force_dark_bg) {
-                        (Some(c), false) => {
-                            let a = parse_color(c.settings.get("color").and_then(|x| x.as_str()).unwrap_or("#220022"));
-                            let b = c.settings.get("color2").and_then(|x| x.as_str()).map(parse_color).unwrap_or(darken(a, 0x40));
-                            (a, b)
-                        }
-                        _ => (parse_color("#220022"), parse_color("#000022")),
+                if before.force_dark_bg != self.cfg.force_dark_bg || before.theme != self.cfg.theme {
+                    let bg = match &self.channel {
+                        Some(c) => self.channel_bg(&c.settings),
+                        None => self.theme().default_bg,
                     };
+                    self.bg_target = bg;
                 }
                 if ok {
                     self.save_local_storage();
                     keep = false;
+                }
+            }
+            Dialog::RoomList => {
+                let th = Theme::current(ctx);
+                let icons = (self.assets.nochat.id(), self.assets.crownsolo.id());
+                let mut sort = self.cfg.room_sort.clone();
+                let action = room_list_modal(ctx, &th, &self.channels, icons, &mut sort);
+                if sort != self.cfg.room_sort {
+                    self.cfg.room_sort = sort;
+                    self.cfg.save();
+                }
+                match action {
+                    RoomAction::None => {}
+                    RoomAction::Close => keep = false,
+                    RoomAction::Join(id) => {
+                        self.set_channel(&id, None);
+                        keep = false;
+                    }
+                    RoomAction::New => {
+                        keep = false;
+                        self.dialog = Some(Dialog::NewRoom { name: String::new(), visible: true });
+                    }
+                }
+                if !keep {
+                    // the web client sends `-ls` whenever the room-list modal closes
+                    self.net.send(json!({"m": "-ls"}));
                 }
             }
             Dialog::Language(sel) => {

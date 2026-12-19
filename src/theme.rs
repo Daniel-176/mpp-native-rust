@@ -45,6 +45,8 @@ impl ThemeId {
             ThemeId::Frontend | ThemeId::NextFrontend => Theme {
                 canvas: if self == ThemeId::NextFrontend { CanvasStyle::Flat } else { CanvasStyle::Gradient },
                 bottom_bg: None,
+                default_bg: (c(0x22, 0x00, 0x22), c(0x00, 0x00, 0x22)),
+                dialog_heading: Color32::WHITE,
                 room_fill: c(0x44, 0x44, 0x44),
                 room_stroke: c(0xcc, 0xcc, 0xcc),
                 room_expand: c(0x77, 0x77, 0x77),
@@ -63,8 +65,11 @@ impl ThemeId {
                 dd_hover: c(0x66, 0x66, 0x66),
                 dd_new: c(0x11, 0x11, 0x11),
                 dd_new_hover: c(0x33, 0x33, 0x33),
-                dialog_fill: c(0x22, 0x22, 0x22),
-                dialog_stroke: c(0x55, 0x55, 0x55),
+                // .dialog: frontend-main #222 / #555; mppnet-experimental `background: #111; border: 1px solid #aaa; box-shadow: 0 0 60px #000`
+                dialog_fill: if self == ThemeId::NextFrontend { c(0x11, 0x11, 0x11) } else { c(0x22, 0x22, 0x22) },
+                dialog_stroke: if self == ThemeId::NextFrontend { c(0xaa, 0xaa, 0xaa) } else { c(0x55, 0x55, 0x55) },
+                dialog_glow: if self == ThemeId::NextFrontend { 60 } else { 8 },
+                submit_text: Color32::BLACK,
                 dialog_text: Color32::WHITE,
                 dialog_shadow: c(0x44, 0x44, 0x44),
                 notif_fill: c(0x22, 0x22, 0x22),
@@ -96,7 +101,13 @@ impl ThemeId {
             },
             ThemeId::GoldenDays => Theme {
                 canvas: CanvasStyle::Gradient,
-                bottom_bg: Some(c(0x99, 0xaa, 0x99)),
+                // `#bottom { background: #9a9 }` only shows until script.js runs: setColor() then sets
+                // `bottom.style.background = color2` (colour2 defaults to colour1 - 0x40) and the body gradient, and
+                // setColorToDefault() is setColor("#000000", "#000000")
+                bottom_bg: None,
+                default_bg: (c(0, 0, 0), c(0, 0, 0)),
+                // `a { color: #f46 }`, the red of screen.css
+                dialog_heading: c(0xff, 0x44, 0x66),
                 room_fill: c(0x88, 0x99, 0x88),
                 room_stroke: c(0xaa, 0xbb, 0xaa),
                 room_expand: c(0xaa, 0xbb, 0xaa),
@@ -120,6 +131,8 @@ impl ThemeId {
                 // dialogs inherit `color: white; text-shadow: #444 1px 1px` from body; notifications set `color: #444; text-shadow: #ccc 1px 1px`
                 dialog_fill: c(0xcc, 0xdd, 0xcc),
                 dialog_stroke: c(0x99, 0xaa, 0x99),
+                dialog_glow: 8,
+                submit_text: Color32::WHITE,
                 dialog_text: Color32::WHITE,
                 dialog_shadow: c(0x44, 0x44, 0x44),
                 notif_shadow: c(0xcc, 0xcc, 0xcc),
@@ -167,6 +180,10 @@ pub struct Theme {
     pub canvas: CanvasStyle,
     /// `None`: follow the room's second background colour (`var(--color2)`)
     pub bottom_bg: Option<Color32>,
+    /// background (centre, edge) when the room has no colour, and before connecting
+    pub default_bg: (Color32, Color32),
+    /// underlined section titles in dialogs ("Chat", "Piano", "Misc")
+    pub dialog_heading: Color32,
     pub room_fill: Color32,
     pub room_stroke: Color32,
     pub room_expand: Color32,
@@ -192,6 +209,10 @@ pub struct Theme {
     pub dialog_text: Color32,
     /// CSS `text-shadow` inherited by every label (1px 1px)
     pub dialog_shadow: Color32,
+    /// `box-shadow` blur radius of `.dialog`
+    pub dialog_glow: u8,
+    /// text colour of the yellow submit button
+    pub submit_text: Color32,
     pub notif_fill: Color32,
     pub notif_stroke: Color32,
     pub notif_text: Color32,
@@ -220,7 +241,7 @@ pub struct Theme {
     pub cursor_label_off: (f32, f32),
     pub cursor_label_h: f32,
     pub cursor_w: f32,
-    /// draw the server tag (BOT, MOD...) as a pill inside the cursor label
+    /// draw server tags and badges (BOT, MOD, VANISH, AFK...) in the cursor labels and the names row
     pub cursor_tags: bool,
     /// `#names` box: right edge = `names_frac * width - names_minus`
     pub names_frac: f32,

@@ -12,6 +12,7 @@ mod net;
 mod overlays;
 mod piano;
 mod twemoji;
+mod blur;
 mod theme;
 mod ui;
 

@@ -30,6 +30,8 @@ pub struct Config {
     pub force_dark_bg: bool,
     /// ThemeId::key(); native-only, kept in config.json
     pub theme: String,
+    /// NextFrontend room list: popularity | name | capacity
+    pub room_sort: String,
     pub midi_input: Option<String>,
     pub midi_output: Option<String>,
     pub piano_mutes: Vec<String>,
@@ -76,6 +78,7 @@ impl Default for Config {
             hide_bots: false,
             force_dark_bg: false,
             theme: "frontend".into(),
+            room_sort: "popularity".into(),
             midi_input: None,
             midi_output: None,
             piano_mutes: vec![],

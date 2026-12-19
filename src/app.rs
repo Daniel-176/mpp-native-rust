@@ -47,6 +47,8 @@ pub enum Dialog {
         limit: String,
     },
     ClientSettings,
+    /// NextFrontend room-list modal (`#room-list`)
+    RoomList,
     Language(usize),
     Account { token: String },
     TokenPrompt { token: String, remember: bool },
@@ -75,7 +77,7 @@ pub struct KeyState {
     pub blips: VecDeque<(Instant, Color32)>,
 }
 
-const MAX_NOTE_BLIPS_PER_KEY: usize = 64;
+const MAX_NOTE_BLIPS_PER_KEY: usize = 20;
 
 struct NoteBatch {
     notes: Vec<Value>,
@@ -147,6 +149,9 @@ pub struct App {
     pub notifs: Vec<Notif>,
     pub chat_input: String,
     pub focus_chat: bool,
+    /// a reply button is being held: egui drops the chat input's focus on any press elsewhere, which would hide the
+    /// button (shown only while chatting) before the mouse is released and swallow the click
+    pub reply_press: bool,
     pub chatting: bool,
     /// pixels the focused chat list is scrolled up from the bottom
     pub chat_scroll: f32,
@@ -292,6 +297,22 @@ pub fn darken(c: Color32, n: u8) -> Color32 {
 }
 
 impl App {
+    pub fn theme(&self) -> crate::theme::Theme {
+        crate::theme::ThemeId::from_key(&self.cfg.theme).theme()
+    }
+
+    /// Background (centre, edge) for a room's settings: its colour (`color2` defaults to colour - 0x40), else the theme default.
+    pub fn channel_bg(&self, settings: &Value) -> (Color32, Color32) {
+        match settings.get("color").and_then(|c| c.as_str()) {
+            Some(c) if !self.cfg.force_dark_bg => {
+                let a = parse_color(c);
+                let b = settings.get("color2").and_then(|c| c.as_str()).map(parse_color).unwrap_or(darken(a, 0x40));
+                (a, b)
+            }
+            _ => self.theme().default_bg,
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         let ctx = &cc.egui_ctx;
         load_fonts(ctx, false);
@@ -383,7 +404,7 @@ impl App {
         }).expect("note dispatch thread");
         let net = Net::spawn(ctx.clone(), cfg.ws_url.clone(), cfg.origin.clone(), cfg.token.clone(), cfg.last_room.clone());
         let (midi_tx, midi_rx) = channel();
-        let default_bg = (parse_color("#220022"), parse_color("#000022"));
+        let default_bg = crate::theme::ThemeId::from_key(&cfg.theme).theme().default_bg;
         let muted_notes = cfg.piano_mutes.iter().cloned().collect();
         let muted_chat = cfg.chat_mutes.iter().cloned().collect();
         let hidden_cursors = cfg.cursor_hides.iter().cloned().collect();
@@ -428,6 +449,7 @@ impl App {
             notifs: vec![],
             chat_input: String::new(),
             focus_chat: false,
+            reply_press: false,
             chatting: false,
             chat_scroll: 0.0,
             reply_to: None,
@@ -609,7 +631,7 @@ impl App {
                     self.channel = None;
                     self.ppl.clear();
                     self.me_id.clear();
-                    self.bg_target = (parse_color("#220022"), parse_color("#000022"));
+                    self.bg_target = self.theme().default_bg;
                 }
                 Event::Msg(m) => self.handle_msg(m),
             }
@@ -686,15 +708,7 @@ impl App {
                             self.upsert(v);
                         }
                     }
-                    let c1 = ch.settings.get("color").and_then(|c| c.as_str());
-                    self.bg_target = match c1 {
-                        Some(c) if !self.cfg.force_dark_bg => {
-                            let a = parse_color(c);
-                            let b = ch.settings.get("color2").and_then(|c| c.as_str()).map(parse_color).unwrap_or(darken(a, 0x40));
-                            (a, b)
-                        }
-                        _ => (parse_color("#220022"), parse_color("#000022")),
-                    };
+                    self.bg_target = self.channel_bg(&ch.settings);
                     if self.cfg.last_room != ch.id {
                         self.cfg.last_room = ch.id.clone();
                         self.save_local_storage();
