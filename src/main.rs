@@ -1,11 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod anim;
 mod app;
 mod audio;
 mod config;
 mod i18n;
 mod images;
 mod log;
+mod markdown;
 mod midi;
 mod model;
 mod net;

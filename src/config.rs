@@ -30,6 +30,10 @@ pub struct Config {
     pub force_dark_bg: bool,
     /// ThemeId::key(); native-only, kept in config.json
     pub theme: String,
+    /// highlight colour of NextFrontend dialogs (#rrggbb)
+    pub accent: String,
+    /// render chat markdown (bold, italic, code, spoilers...)
+    pub markdown: bool,
     /// NextFrontend room list: popularity | name | capacity
     pub room_sort: String,
     pub midi_input: Option<String>,
@@ -78,6 +82,8 @@ impl Default for Config {
             hide_bots: false,
             force_dark_bg: false,
             theme: "frontend".into(),
+            accent: "#4a90e2".into(),
+            markdown: true,
             room_sort: "popularity".into(),
             midi_input: None,
             midi_output: None,

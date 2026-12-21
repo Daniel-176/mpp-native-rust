@@ -1,5 +1,7 @@
 # mpp-native
 
+> ⚠ Vibecoded. This project was written almost entirely by an AI coding assistant (Claude), directed and tested by a human. The code hasn't had a careful line-by-line human review. Expect rough edges, and read the code before you trust it with anything important.
+
 Native Rust client for Multiplayer Piano. No browser, no webview, no JS. It talks to the MPP WebSocket protocol directly and draws the same UI as the web frontend with egui.
 
 ## Run
@@ -7,6 +9,12 @@ Native Rust client for Multiplayer Piano. No browser, no webview, no JS. It talk
 cargo run --release
 ```
 Linux needs ALSA dev headers to build (`libasound2-dev` / `alsa-lib`). Windows needs nothing extra.
+
+## Chat markdown
+Chat messages render `**bold**`, `*italic*`, `_italic_`, `__underline__`, `~~strike~~`, `` `code` `` (also ``` ``` ``` blocks) and `||spoilers||` (shown while the pointer is over the message), same syntax as mppnet-experimental. A backslash in front shows a marker literally. Turn it off under Settings > Chat.
+
+## Themes
+Settings > Appearance switches between Frontend (default), NextFrontend and GoldenDays. NextFrontend also has an accent colour.
 
 ## Emoji
 Emoji in chat, names and room names are drawn with [Twemoji](https://github.com/jdecked/twemoji) (CC-BY 4.0, see `assets/twemoji/LICENSE-GRAPHICS.txt`). The PNGs are read from `assets/twemoji/` next to the executable / working directory and decoded on first use; an emoji without an image falls back to text.

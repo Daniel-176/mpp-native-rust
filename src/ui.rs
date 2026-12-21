@@ -97,16 +97,16 @@ fn vgrad(p: &Painter, rect: Rect, stops: &[(f32, Color32)]) {
 
 fn ugly_button(ui: &Ui, p: &Painter, th: &Theme, rect: Rect, id: &str, label: &str, stuck: bool) -> bool {
     let resp = ui.interact(rect, Id::new(("btn", id)), Sense::click());
-    let bg = if stuck {
-        th.btn_stuck
-    } else if resp.hovered() {
-        th.btn_hover
-    } else {
-        th.btn_fill
-    };
+    // `.ugly-button { transition: all 0.25s }`: the fill eases between normal and hover, and presses dip
+    let ht = crate::anim::toggle(ui.ctx(), Id::new(("btn_hover", id)), resp.hovered(), 0.25);
+    let down = resp.is_pointer_button_down_on();
+    let mut bg = if stuck { th.btn_stuck } else { crate::anim::mix(th.btn_fill, th.btn_hover, ht) };
+    if down {
+        bg = crate::anim::mix(bg, Color32::BLACK, 0.18);
+    }
     p.rect_filled(rect, th.btn_radius, bg);
     p.rect_stroke(rect, th.btn_radius, Stroke::new(1.0_f32, th.btn_stroke), StrokeKind::Inside);
-    shadow_text(p, pos2(rect.min.x + 6.0, rect.center().y), Align2::LEFT_CENTER, label, 12.0, WHITE);
+    shadow_text(p, pos2(rect.min.x + 6.0, rect.center().y + if down { 1.0 } else { 0.0 }), Align2::LEFT_CENTER, label, 12.0, WHITE);
     resp.clicked()
 }
 
@@ -139,7 +139,7 @@ impl App {
     /// chat.ts `receive()`: [reply ➦][timestamp][To/From/DM][id] name [➥ replied-to] message. Returns the layout job plus
     /// `section index -> emoji` for the runs of invisible spaces that `twemoji::overlay` replaces with images.
     /// `sw` = width of a space at 13pt.
-    fn chat_job(&self, m: &ChatMsg, wrap: f32, lead: f32, alpha: f32, sw: f32) -> (LayoutJob, HashMap<u32, String>) {
+    fn chat_job(&self, m: &ChatMsg, wrap: f32, lead: f32, alpha: f32, sw: f32, reveal: bool) -> (LayoutJob, HashMap<u32, String>) {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap;
         let f = FontId::proportional(13.0);
@@ -156,6 +156,58 @@ impl App {
             ($t:expr, $font:expr, $col:expr, $bg:expr, $rich:expr) => {
                 append_rich(&mut job, &mut emoji, &mut first, $t, $font, $col, $bg, sw, $rich)
             };
+        }
+        // message text with markdown (see markdown.rs): bold, italic, underline, strike, code and spoilers
+        let md_on = self.cfg.markdown;
+        macro_rules! addm {
+            ($t:expr, $col:expr) => {{
+                let text: &str = $t;
+                let spans = if md_on {
+                    crate::markdown::parse(text)
+                } else {
+                    vec![crate::markdown::Span { text: text.to_string(), style: Default::default() }]
+                };
+                for sp in spans {
+                    let st = sp.style;
+                    let font = if st.code { &mono } else if st.bold { &fb } else { &f };
+                    let mut col: Color32 = $col;
+                    let mut bg = none;
+                    let mut rich = true;
+                    let mut txt = sp.text.clone();
+                    if st.code {
+                        // `code { background: #222 }`: literal text in a monospace font, no emoji images
+                        col = Color32::from_rgb(0xee, 0xee, 0xee).gamma_multiply(alpha);
+                        bg = Color32::from_rgb(0x22, 0x22, 0x22).gamma_multiply(alpha);
+                        rich = false;
+                    }
+                    if st.spoiler {
+                        if reveal {
+                            bg = Color32::from_rgba_unmultiplied(64, 80, 80, 191).gamma_multiply(alpha);
+                        } else {
+                            // hidden: a dark box about as wide as the text. Spaces rather than the text itself, since the
+                            // chat's drop shadow is drawn with an override colour that would show hidden glyphs.
+                            let n = ((txt.chars().count() as f32) * 6.5 / sw.max(1.0)).ceil().max(1.0) as usize;
+                            txt = " ".repeat(n);
+                            bg = Color32::from_rgb(0x22, 0x22, 0x22).gamma_multiply(alpha);
+                            rich = false;
+                        }
+                    }
+                    let before = job.sections.len();
+                    append_rich(&mut job, &mut emoji, &mut first, &txt, font, col, bg, sw, rich);
+                    for sec in &mut job.sections[before..] {
+                        if sec.format.color == Color32::TRANSPARENT {
+                            continue; // emoji placeholders
+                        }
+                        sec.format.italics = st.italic;
+                        if st.underline {
+                            sec.format.underline = Stroke::new(1.0_f32, sec.format.color);
+                        }
+                        if st.strike {
+                            sec.format.strikethrough = Stroke::new(1.0_f32, sec.format.color);
+                        }
+                    }
+                }
+            }};
         }
         if self.cfg.show_timestamps {
             use chrono::TimeZone;
@@ -222,17 +274,17 @@ impl App {
                 }
             });
             let Some((i, id)) = hit else {
-                add!(rest, &f, sender_col, none, true);
+                addm!(rest, sender_col);
                 break;
             };
             let Some(user) = self.ppl.iter().find(|p| p.id == id) else {
                 // unknown id: keep the text as typed (up to and including the '@')
-                add!(&rest[..i + 1], &f, sender_col, none, true);
+                addm!(&rest[..i + 1], sender_col);
                 rest = &rest[i + 1..];
                 continue;
             };
             if i > 0 {
-                add!(&rest[..i], &f, sender_col, none, true);
+                addm!(&rest[..i], sender_col);
             }
             if user.id == self.me_id {
                 add!(&format!(" {} ", user.name), &f, white, user.color.gamma_multiply(alpha), true);
@@ -254,7 +306,8 @@ impl App {
         radial(&p, screen, self.bg_cur.0, self.bg_cur.1);
         self.images.poll(ctx);
 
-        let th = ThemeId::from_key(&self.cfg.theme).theme();
+        let mut th = ThemeId::from_key(&self.cfg.theme).theme();
+        th.accent = parse_color(&self.cfg.accent);
         th.publish(ctx);
         if self.fonts_dejavu != th.dejavu_font {
             load_fonts(ctx, th.dejavu_font);
@@ -271,6 +324,8 @@ impl App {
             let sw = p.fonts(|f| f.glyph_width(&FontId::proportional(13.0), ' '));
             // lay out the visible history, newest first. Idle: newest 50, each older one fainter, up to the top of the
             // window. Focused (`#chat.chatting ul`): everything opaque, `max-height: 50em; overflow-y: scroll`.
+            // the message under the pointer last frame: its spoilers are revealed (`.spoiler:hover`)
+            let hover_id: Option<String> = ctx.data_mut(|d| d.remove_temp::<String>(Id::new("chat_hover")));
             let mut items: Vec<(usize, std::sync::Arc<egui::Galley>, HashMap<u32, String>, f32, f32)> = vec![];
             let (mut total, mut shown) = (0.0f32, 0usize);
             for (i, m) in self.chat.iter().enumerate().rev() {
@@ -286,7 +341,7 @@ impl App {
                 if alpha <= 0.01 {
                     break;
                 }
-                let (job, emo) = self.chat_job(m, w - 30.0, 0.0, alpha, sw);
+                let (job, emo) = self.chat_job(m, w - 30.0, 0.0, alpha, sw, chatting && hover_id.as_deref() == Some(m.id.as_str()));
                 let g = p.layout_job(job);
                 // room for the thumbnail, once it has loaded
                 let thumb_h = crate::images::image_url(&m.text)
@@ -366,6 +421,10 @@ impl App {
                 // geometry directly so the reply control appears over text too.
                 let row_hovered = chatting && involved && list_clip.intersects(row_rect)
                     && ctx.input(|input| input.pointer.hover_pos().map_or(false, |pos| row_rect.contains(pos)));
+                if row_hovered {
+                    let id = self.chat[i].id.clone();
+                    ctx.data_mut(|d| d.insert_temp(Id::new("chat_hover"), id));
+                }
                 // Reserve the reply control's inline space only while it is visible.
                 let text_x = if row_hovered { 28.0 } else { 8.0 };
                 // #chat text-shadow: #888 1px 1px, #aaa while chatting

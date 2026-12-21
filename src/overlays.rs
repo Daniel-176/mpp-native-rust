@@ -1,6 +1,8 @@
 use crate::app::*;
 use crate::i18n::LANGS;
 use crate::model::*;
+use crate::anim;
+use crate::config::Config;
 use crate::theme::Theme;
 use crate::ui::{shadow_text, text_w};
 use eframe::egui::{
@@ -23,7 +25,9 @@ fn dropdown(ui: &mut egui::Ui, id: &str, min_width: f32, size: f32, current: &st
     }
     let mut picked = None;
     if open_now {
-        let area = Area::new(popup_id).order(Order::Tooltip).fixed_pos(btn.rect.left_bottom() + vec2(0.0, 2.0)).show(ui.ctx(), |ui| {
+        let open_p = anim::open_progress(ui.ctx(), id, 0.14);
+        let area = Area::new(popup_id).order(Order::Tooltip).fade_in(false).fixed_pos(btn.rect.left_bottom() + vec2(0.0, 2.0 - (1.0 - open_p) * 6.0)).show(ui.ctx(), |ui| {
+            ui.set_opacity(open_p);
             Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_min_width((btn.rect.width() - 12.0).max(0.0));
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -74,7 +78,9 @@ fn backdrop(ctx: &Context, id: &str) -> bool {
         if th.modal_blur {
             ui.painter().add(crate::blur::shape(ctx, r));
         }
-        ui.painter().rect_filled(r, 0.0, th.modal_bg);
+        // fades in with the dialog
+        let p = anim::open_progress(ctx, &format!("bg-{id}"), 0.2);
+        ui.painter().rect_filled(r, 0.0, th.modal_bg.gamma_multiply(p));
         clicked = resp.clicked();
     });
     clicked
@@ -104,6 +110,205 @@ fn add_text_shadows(ctx: &Context, layer: egui::LayerId, from: usize, texts: &[C
             });
         }
     });
+}
+
+enum SettingsAction {
+    None,
+    Close,
+    /// close the dialog and press this bottom-bar button (language, account)
+    Button(&'static str),
+}
+
+/// Section title inside a settings tab: small caps in the accent colour (modern) or the underlined heading.
+fn section_label(ui: &mut egui::Ui, th: &Theme, text: &str) {
+    if th.modern_modals {
+        ui.add_space(6.0);
+        ui.label(RichText::new(text.to_uppercase()).size(11.5).color(th.accent.gamma_multiply(0.85)));
+        ui.add_space(2.0);
+    } else {
+        ui.label(RichText::new(text).size(16.0).underline().color(th.dialog_heading));
+    }
+}
+
+const ACCENTS: [&str; 8] = ["#4a90e2", "#ff5a00", "#3f9a5a", "#9b59b6", "#e84393", "#e2b100", "#1aa8a8", "#e74c4c"];
+
+/// The Settings dialog: title bar, tabs with a sliding underline, the tab's settings and a footer. Changes are written to
+/// `cfg` as they are made (the caller saves them), so Ok only closes it.
+fn settings_modal(ctx: &Context, th: &Theme, cfg: &mut Config, tr: &dyn Fn(&str) -> String, ok_text: &str) -> SettingsAction {
+    const W: f32 = 520.0;
+    const H: f32 = 440.0;
+    let screen = ctx.screen_rect();
+    let mut action = SettingsAction::None;
+    if backdrop(ctx, "client") {
+        action = SettingsAction::Close;
+    }
+    let p = anim::open_progress(ctx, "dlg-client", 0.18);
+    let min = pos2(screen.center().x - W / 2.0 - 10.0, screen.center().y - H / 2.0 + (1.0 - p) * 14.0);
+    Area::new(Id::new(("client", "dlg"))).order(Order::Tooltip).fade_in(false).fixed_pos(min).show(ctx, |ui| {
+        ui.set_opacity(p);
+        let (layer, shadow_from) = (ui.layer_id(), ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0));
+        Frame::new()
+            .fill(th.dialog_fill)
+            .stroke(Stroke::new(1.0_f32, th.dialog_stroke))
+            .corner_radius(if th.modern_modals { 12.0 } else { 4.0 })
+            .inner_margin(Margin::same(10))
+            .shadow(Shadow { offset: [0, if th.modern_modals { 8 } else { 0 }], blur: th.dialog_glow, spread: 0, color: Color32::BLACK })
+            .show(ui, |ui| {
+                ui.set_width(W);
+                ui.set_height(H);
+                let pad = ui.max_rect().expand(10.0);
+                ui.set_clip_rect(pad.intersect(ui.clip_rect()));
+                ui.data_mut(|d| d.insert_temp(Id::new(DLG_PAD), pad));
+                if th.modern_modals {
+                    modern_visuals(ui, th);
+                } else {
+                    let v = ui.visuals_mut();
+                    v.override_text_color = Some(th.dialog_text);
+                    v.extreme_bg_color = Color32::WHITE;
+                    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x76, 0x76, 0x76));
+                    v.widgets.inactive.corner_radius = egui::CornerRadius::same(2);
+                    v.widgets.hovered.corner_radius = egui::CornerRadius::same(2);
+                    v.selection.stroke = Stroke::new(2.0_f32, Color32::from_rgb(0x10, 0x6f, 0xe6));
+                }
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if modern_header(ui, th, &tr("Settings")) {
+                    action = SettingsAction::Close;
+                }
+
+                // tabs
+                let tabs = [tr("Chat"), tr("Piano"), tr("Appearance"), tr("Misc"), tr("Account")];
+                let cur: usize = ui.data(|d| d.get_temp(Id::new("settings_tab"))).unwrap_or(0).min(tabs.len() - 1);
+                let tab_col = if th.dialog_heading != th.dialog_text { th.dialog_heading } else { th.accent };
+                let (row, _) = ui.allocate_exact_size(vec2(W, 32.0), Sense::hover());
+                let tp = ui.painter().clone();
+                tp.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0_f32, Color32::from_white_alpha(28)));
+                let (mut x, mut new_cur, mut target) = (row.min.x + 4.0, cur, (row.min.x, 40.0));
+                for (i, label) in tabs.iter().enumerate() {
+                    let w = text_w(&tp, label, 14.0) + 24.0;
+                    let r = Rect::from_min_size(pos2(x, row.min.y), vec2(w, 32.0));
+                    let resp = ui.interact(r, Id::new(("settings_tab_btn", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let hot = anim::toggle(ctx, Id::new(("settings_tab_hot", i)), resp.hovered() || i == cur, 0.15);
+                    let col = anim::mix(th.dialog_text.gamma_multiply(0.6), th.dialog_text, hot);
+                    tp.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, label, FontId::proportional(14.0), col);
+                    if resp.clicked() {
+                        new_cur = i;
+                    }
+                    if i == cur {
+                        target = (r.min.x, w);
+                    }
+                    x += w + 2.0;
+                }
+                // the underline slides to the selected tab
+                let ux = ctx.animate_value_with_time(Id::new("settings_tab_x"), target.0, 0.18);
+                let uw = ctx.animate_value_with_time(Id::new("settings_tab_w"), target.1, 0.18);
+                tp.rect_filled(Rect::from_min_size(pos2(ux, row.max.y - 2.0), vec2(uw, 2.0)), 1.0, tab_col);
+                if new_cur != cur {
+                    ui.data_mut(|d| d.insert_temp(Id::new("settings_tab"), new_cur));
+                }
+                ui.add_space(8.0);
+
+                // the tab's settings
+                let card_h = H - 40.0 - 32.0 - 8.0 - 72.0;
+                Frame::new()
+                    .fill(if th.modern_modals { Color32::from_white_alpha(9) } else { Color32::TRANSPARENT })
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_size(vec2(W - 24.0, card_h - 24.0));
+                        ScrollArea::vertical().id_salt(("settings_scroll", cur)).auto_shrink([false, false]).max_height(card_h - 24.0).show(ui, |ui| match cur {
+                            0 => {
+                                web_checkbox(ui, &mut cfg.show_timestamps, tr("Show timestamps in chat:"), 14.0);
+                                web_checkbox(ui, &mut cfg.show_ids, tr("Show user IDs in chat:"), 14.0);
+                                web_checkbox(ui, &mut cfg.no_chat_colors, tr("No chat colors:"), 14.0);
+                                web_checkbox(ui, &mut cfg.hide_chat, tr("Hide chat:"), 14.0);
+                                web_checkbox(ui, &mut cfg.markdown, "Render markdown:", 14.0);
+                            }
+                            1 => {
+                                web_checkbox(ui, &mut cfg.show_piano_notes, tr("Show piano notes:"), 14.0);
+                                web_checkbox(ui, &mut cfg.hide_piano, tr("Hide piano:"), 14.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Highlighted notes:").size(14.0));
+                                    let cur = if cfg.highlight_scale_notes.is_empty() { "No highlighted notes".to_string() } else { cfg.highlight_scale_notes.clone() };
+                                    let mut items: Vec<&str> = vec!["No highlighted notes"];
+                                    items.extend(crate::piano::SCALES.iter().map(|(n, _)| *n));
+                                    if let Some(i) = dropdown(ui, "hl_scale", 170.0, 13.0, &cur, &items) {
+                                        cfg.highlight_scale_notes = if i == 0 { String::new() } else { items[i].to_string() };
+                                    }
+                                });
+                            }
+                            2 => {
+                                section_label(ui, th, "Theme");
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Theme:").size(14.0));
+                                    let cur = crate::theme::ThemeId::from_key(&cfg.theme);
+                                    let labels: Vec<&str> = crate::theme::ThemeId::ALL.iter().map(|t| t.label()).collect();
+                                    if let Some(i) = dropdown(ui, "theme", 150.0, 13.0, cur.label(), &labels) {
+                                        cfg.theme = crate::theme::ThemeId::ALL[i].key().to_string();
+                                    }
+                                });
+                                if th.modern_modals {
+                                    ui.add_space(8.0);
+                                    section_label(ui, th, "UI color");
+                                    ui.label(RichText::new("Used for highlights, selections, switches and the active tab.").size(12.0).color(th.dialog_text.gamma_multiply(0.65)));
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        for hex in ACCENTS {
+                                            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+                                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                            let hot = anim::toggle(ctx, Id::new(("accent_hot", hex)), resp.hovered(), 0.15);
+                                            let rr = r.expand(hot * 2.0);
+                                            ui.painter().rect_filled(rr, 6.0, parse_color(hex));
+                                            if cfg.accent.eq_ignore_ascii_case(hex) {
+                                                ui.painter().rect_stroke(rr.expand(2.0), 7.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Outside);
+                                            }
+                                            if resp.clicked() {
+                                                cfg.accent = hex.to_string();
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Custom (hex)").size(14.0));
+                                        ui.add(egui::TextEdit::singleline(&mut cfg.accent).desired_width(90.0).font(FontId::monospace(13.0)));
+                                        let (r, _) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::hover());
+                                        ui.painter().rect_filled(r, 5.0, parse_color(&cfg.accent));
+                                    });
+                                }
+                                ui.add_space(8.0);
+                                section_label(ui, th, "Display");
+                                web_checkbox(ui, &mut cfg.force_dark_bg, tr("Force dark background:"), 14.0);
+                                web_checkbox(ui, &mut cfg.hide_cursors, tr("Hide all cursors:"), 14.0);
+                            }
+                            3 => {
+                                web_checkbox(ui, &mut cfg.hide_bots, tr("Hide all bots:"), 14.0);
+                                ui.add_space(8.0);
+                                section_label(ui, th, "Language");
+                                if ui.button(RichText::new("Change language...").size(13.0)).clicked() {
+                                    action = SettingsAction::Button("lang");
+                                }
+                            }
+                            _ => {
+                                ui.label(RichText::new("Sign in with a token to use your account's name and color.").size(13.0));
+                                ui.add_space(6.0);
+                                if ui.button(RichText::new("Account settings...").size(13.0)).clicked() {
+                                    action = SettingsAction::Button("account");
+                                }
+                            }
+                        });
+                    });
+
+                // footer
+                let p = ui.painter().clone();
+                p.text(pos2(pad.min.x + 22.0, pad.max.y - 22.0), Align2::LEFT_CENTER, tr("Changes apply right away."), FontId::proportional(12.0), th.dialog_text.gamma_multiply(0.6));
+                if yellow_button(ui, ok_text) {
+                    action = SettingsAction::Close;
+                }
+            });
+        if !th.modern_modals {
+            add_text_shadows(ctx, layer, shadow_from, &[th.dialog_text, th.dialog_heading], th.dialog_shadow);
+        }
+    });
+    action
 }
 
 enum RoomAction {
@@ -219,11 +424,10 @@ fn room_list_modal(ctx: &Context, th: &Theme, channels: &[ChannelInfo], icons: (
                         } else {
                             None
                         };
-                        let bg = if resp.hovered() {
-                            Some(Color32::from_rgb(0x3a, 0x3a, 0x3a))
-                        } else {
-                            inline_bg.or(if is_cheez { Some(Color32::from_rgb(0x3a, 0x3a, 0x1a)) } else { None })
-                        };
+                        // `transition: background 0.15s` on hover
+                        let base = inline_bg.or(if is_cheez { Some(Color32::from_rgb(0x3a, 0x3a, 0x1a)) } else { None });
+                        let ht = anim::toggle(ctx, Id::new(("room_row_hover", i)), resp.hovered(), 0.15);
+                        let bg = if ht > 0.01 { Some(anim::mix(base.unwrap_or(Color32::TRANSPARENT), Color32::from_rgb(0x3a, 0x3a, 0x3a), ht)) } else { base };
                         let p = ui.painter();
                         if let Some(bg) = bg {
                             p.rect_filled(r, 0.0, bg);
@@ -275,19 +479,73 @@ fn room_list_modal(ctx: &Context, th: &Theme, channels: &[ChannelInfo], icons: (
 
 /// `.dialog`: 400px wide content box + 10px padding + 1px #555 border, `left: 50%; margin-left: -200px;
 /// margin-top: -height/2`, `overflow: hidden`, on the blue translucent `#modal .bg`. Returns true if the backdrop was clicked.
+/// Title of a dialog in the modern (NextFrontend) skin.
+fn modal_title(id: &str) -> &'static str {
+    match id {
+        "motd" => "Message of the Day",
+        "newroom" => "New Room",
+        "rename" => "Rename",
+        "roomset" => "Room Settings",
+        "lang" => "Language",
+        "tokenprompt" => "Sign In",
+        "localstorage" => "Saved Settings",
+        "account" => "Account",
+        _ => "Settings",
+    }
+}
+
+/// Flat controls for the modern skin: rounded, subtle borders, accent on focus and selection.
+fn modern_visuals(ui: &mut egui::Ui, th: &Theme) {
+    let v = ui.visuals_mut();
+    v.override_text_color = Some(th.dialog_text);
+    v.extreme_bg_color = Color32::from_black_alpha(110);
+    v.selection.bg_fill = th.accent.gamma_multiply(0.55);
+    v.selection.stroke = Stroke::new(1.5_f32, th.accent);
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = egui::CornerRadius::same(6);
+        w.weak_bg_fill = Color32::from_white_alpha(14);
+        w.bg_fill = Color32::from_white_alpha(14);
+    }
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(30));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, th.accent.gamma_multiply(0.8));
+    v.widgets.hovered.weak_bg_fill = Color32::from_white_alpha(24);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, th.accent);
+}
+
+/// Title row of the modern skin: the dialog name and a close button. True when closed.
+fn modern_header(ui: &mut egui::Ui, th: &Theme, title: &str) -> bool {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let p = ui.painter().clone();
+    p.text(pos2(row.min.x + 10.0, row.center().y), Align2::LEFT_CENTER, title, FontId::proportional(21.0), th.dialog_text);
+    let xr = Rect::from_center_size(pos2(row.max.x - 14.0, row.center().y), vec2(26.0, 26.0));
+    let resp = ui.interact(xr, Id::new(("modal_close", title)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let t = anim::toggle(ui.ctx(), Id::new(("modal_close_hover", title)), resp.hovered(), 0.15);
+    p.rect_filled(xr, 6.0, Color32::from_rgba_unmultiplied(0xe7, 0x4c, 0x4c, (60.0 * t) as u8));
+    let c = anim::mix(Color32::from_rgb(0xd0, 0x55, 0x5f), Color32::from_rgb(0xff, 0x6b, 0x6b), t);
+    let m = xr.center();
+    let s = Stroke::new(2.0_f32, c);
+    p.line_segment([m + vec2(-5.0, -5.0), m + vec2(5.0, 5.0)], s);
+    p.line_segment([m + vec2(-5.0, 5.0), m + vec2(5.0, -5.0)], s);
+    resp.clicked()
+}
+
 fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let screen = ctx.screen_rect();
-    let bg_clicked = backdrop(ctx, id);
-    let h = dlg_height(id);
-    let min = pos2(screen.center().x - 200.0, screen.center().y - h / 2.0);
-    Area::new(Id::new((id, "dlg"))).order(Order::Tooltip).fixed_pos(min).show(ctx, |ui| {
+    let th = Theme::current(ctx);
+    let mut closed = backdrop(ctx, id);
+    let head = if th.modern_modals { 40.0 } else { 0.0 };
+    let h = dlg_height(id) + head;
+    let p = anim::open_progress(ctx, &format!("dlg-{id}"), 0.18);
+    let min = pos2(screen.center().x - 200.0, screen.center().y - h / 2.0 + (1.0 - p) * 14.0);
+    Area::new(Id::new((id, "dlg"))).order(Order::Tooltip).fade_in(false).fixed_pos(min).show(ctx, |ui| {
+        ui.set_opacity(p);
         let (layer, shadow_from) = (ui.layer_id(), ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0));
         Frame::new()
-            .fill(Theme::current(ctx).dialog_fill)
-            .stroke(Stroke::new(1.0_f32, Theme::current(ctx).dialog_stroke))
-            .corner_radius(4.0)
+            .fill(th.dialog_fill)
+            .stroke(Stroke::new(1.0_f32, th.dialog_stroke))
+            .corner_radius(if th.modern_modals { 12.0 } else { 4.0 })
             .inner_margin(Margin::same(10))
-            .shadow(Shadow { offset: [0, 0], blur: Theme::current(ctx).dialog_glow, spread: 0, color: Color32::BLACK })
+            .shadow(Shadow { offset: [0, if th.modern_modals { 8 } else { 0 }], blur: th.dialog_glow, spread: 0, color: Color32::BLACK })
             .show(ui, |ui| {
                 ui.set_width(400.0);
                 ui.set_height(h);
@@ -295,26 +553,37 @@ fn modal(ctx: &Context, id: &str, _width: f32, add: impl FnOnce(&mut egui::Ui)) 
                 let pad = ui.max_rect().expand(10.0);
                 ui.set_clip_rect(pad.intersect(ui.clip_rect()));
                 ui.data_mut(|d| d.insert_temp(Id::new(DLG_PAD), pad));
-                {
-                    let v = ui.visuals_mut();
-                    v.override_text_color = Some(Theme::current(ctx).dialog_text);
-                    // browser-default <input>: white field, thin grey border, blue focus ring
-                    v.extreme_bg_color = Color32::WHITE;
-                    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x76, 0x76, 0x76));
-                    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x4f, 0x4f, 0x4f));
-                    v.widgets.inactive.corner_radius = egui::CornerRadius::same(2);
-                    v.widgets.hovered.corner_radius = egui::CornerRadius::same(2);
-                    v.selection.stroke = Stroke::new(2.0_f32, Color32::from_rgb(0x10, 0x6f, 0xe6));
+                if th.modern_modals {
+                    modern_visuals(ui, &th);
+                    if modern_header(ui, &th, modal_title(id)) {
+                        closed = true;
+                    }
+                    Frame::new().fill(Color32::from_white_alpha(9)).corner_radius(8.0).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ScrollArea::vertical().auto_shrink([false, false]).max_height(h - head - 30.0).show(ui, |ui| add(ui));
+                    });
+                } else {
+                    {
+                        let v = ui.visuals_mut();
+                        v.override_text_color = Some(th.dialog_text);
+                        // browser-default <input>: white field, thin grey border, blue focus ring
+                        v.extreme_bg_color = Color32::WHITE;
+                        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x76, 0x76, 0x76));
+                        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x4f, 0x4f, 0x4f));
+                        v.widgets.inactive.corner_radius = egui::CornerRadius::same(2);
+                        v.widgets.hovered.corner_radius = egui::CornerRadius::same(2);
+                        v.selection.stroke = Stroke::new(2.0_f32, Color32::from_rgb(0x10, 0x6f, 0xe6));
+                    }
+                    // `.dialog p { margin: 10px }`
+                    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 0 }).show(ui, |ui| {
+                        ScrollArea::vertical().auto_shrink([false, false]).max_height(h - 10.0).show(ui, |ui| add(ui));
+                    });
                 }
-                // `.dialog p { margin: 10px }`
-                Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 0 }).show(ui, |ui| {
-                    ScrollArea::vertical().auto_shrink([false, false]).max_height(h - 10.0).show(ui, |ui| add(ui));
-                });
             });
-        let th = Theme::current(ctx);
-        add_text_shadows(ctx, layer, shadow_from, &[th.dialog_text, th.dialog_heading], th.dialog_shadow);
+        if !th.modern_modals {
+            add_text_shadows(ctx, layer, shadow_from, &[th.dialog_text, th.dialog_heading], th.dialog_shadow);
+        }
     });
-    bg_clicked
+    closed
 }
 
 /// `.dialog .submit`: yellow button pinned to the bottom-right corner of the padding box (`bottom/right: -10px`),
@@ -364,24 +633,44 @@ fn hint(s: impl Into<String>) -> RichText {
 /// Native-looking checkbox (`input.checkbox { margin: 0 5px }`) with the inherited `text-shadow: #444 1px 1px` label.
 fn web_checkbox(ui: &mut egui::Ui, v: &mut bool, text: impl AsRef<str>, size: f32) -> bool {
     let text = text.as_ref();
+    let th = Theme::current(ui.ctx());
     let painter = ui.painter().clone();
     let tw = text_w(&painter, text, size);
     let (rect, resp) = ui.allocate_exact_size(vec2(5.0 + 13.0 + 5.0 + tw, size * 1.2), Sense::click());
     if resp.clicked() {
         *v = !*v;
     }
+    // the box eases to its checked colour and the tick draws itself
+    let t = anim::toggle(ui.ctx(), resp.id.with("tick"), *v, 0.14);
+    let hov = anim::toggle(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.15);
     let b = Rect::from_min_size(pos2(rect.min.x + 5.0, rect.center().y - 6.0), vec2(13.0, 13.0));
-    if *v {
-        painter.rect_filled(b, 2.0, Color32::from_rgb(0x00, 0x75, 0xff));
-        let pt = |x: f32, y: f32| pos2(b.min.x + x * 13.0, b.min.y + y * 13.0);
-        painter.line_segment([pt(0.22, 0.52), pt(0.42, 0.72)], Stroke::new(2.0_f32, WHITE));
-        painter.line_segment([pt(0.42, 0.72), pt(0.80, 0.28)], Stroke::new(2.0_f32, WHITE));
+    if th.modern_modals {
+        painter.rect_filled(b, 4.0, anim::mix(Color32::from_white_alpha(12), th.accent, t));
+        let edge = anim::mix(Color32::from_white_alpha(70), th.accent.gamma_multiply(1.0), t.max(hov * 0.7));
+        painter.rect_stroke(b, 4.0, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
     } else {
-        painter.rect_filled(b, 2.0, WHITE);
-        let c = if resp.hovered() { Color32::from_rgb(0x4f, 0x4f, 0x4f) } else { Color32::from_rgb(0x76, 0x76, 0x76) };
-        painter.rect_stroke(b, 2.0, Stroke::new(1.0_f32, c), StrokeKind::Inside);
+        let blue = Color32::from_rgb(0x00, 0x75, 0xff);
+        painter.rect_filled(b, 2.0, anim::mix(WHITE, blue, t));
+        if t < 0.99 {
+            let c = anim::mix(Color32::from_rgb(0x76, 0x76, 0x76), Color32::from_rgb(0x4f, 0x4f, 0x4f), hov);
+            painter.rect_stroke(b, 2.0, Stroke::new(1.0_f32, c.gamma_multiply(1.0 - t)), StrokeKind::Inside);
+        }
     }
-    shadow_text(&painter, pos2(b.max.x + 5.0, rect.center().y), Align2::LEFT_CENTER, text, size, Theme::current(ui.ctx()).dialog_text);
+    if t > 0.01 {
+        let pt = |x: f32, y: f32| pos2(b.min.x + x * 13.0, b.min.y + y * 13.0);
+        let (a0, m0, e0) = (pt(0.22, 0.52), pt(0.42, 0.72), pt(0.80, 0.28));
+        let (p1, p2) = ((t * 2.0).clamp(0.0, 1.0), (t * 2.0 - 1.0).clamp(0.0, 1.0));
+        let s = Stroke::new(2.0_f32, WHITE);
+        painter.line_segment([a0, a0 + (m0 - a0) * p1], s);
+        if p2 > 0.0 {
+            painter.line_segment([m0, m0 + (e0 - m0) * p2], s);
+        }
+    }
+    if th.modern_modals {
+        painter.text(pos2(b.max.x + 6.0, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(size), th.dialog_text);
+    } else {
+        shadow_text(&painter, pos2(b.max.x + 5.0, rect.center().y), Align2::LEFT_CENTER, text, size, th.dialog_text);
+    }
     resp.clicked()
 }
 
@@ -401,7 +690,9 @@ fn roman(n: usize) -> String {
 
 fn notif_box(ctx: &Context, id: &str, pos: egui::Pos2, pivot: Align2, title: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut closed = false;
-    Area::new(Id::new(("notif", id))).order(Order::Foreground).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
+    let np = anim::open_progress(ctx, &format!("notif-{id}"), 0.16);
+    Area::new(Id::new(("notif", id))).order(Order::Foreground).fade_in(false).pivot(pivot).fixed_pos(pos + vec2(0.0, 10.0 * (1.0 - np))).show(ctx, |ui| {
+        ui.set_opacity(np);
         let (layer, shadow_from) = (ui.layer_id(), ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0));
         Frame::new()
             .fill(Theme::current(ctx).notif_fill)
@@ -903,65 +1194,37 @@ impl App {
                 }
             }
             Dialog::ClientSettings => {
-                let mut ok = false;
-                let t = |k: &str| self.i18n.t(k);
-                let names = (
-                    t("Show timestamps in chat:"), t("Show user IDs in chat:"), t("No chat colors:"), t("Hide chat:"),
-                    t("Show piano notes:"), t("Hide piano:"), t("Force dark background:"), t("Hide all cursors:"), t("Hide all bots:"), t("Ok"),
-                );
-                let before = self.cfg.clone();
-                let cfg = &mut self.cfg;
-                if modal(ctx, "client", 380.0, |ui| {
-                    ui.label(RichText::new(t("Chat")).size(16.0).underline().color(Theme::current(ui.ctx()).dialog_heading));
-                    web_checkbox(ui, &mut cfg.show_timestamps, &names.0, 14.0);
-                    web_checkbox(ui, &mut cfg.show_ids, &names.1, 14.0);
-                    web_checkbox(ui, &mut cfg.no_chat_colors, &names.2, 14.0);
-                    web_checkbox(ui, &mut cfg.hide_chat, &names.3, 14.0);
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(t("Piano")).size(16.0).underline().color(Theme::current(ui.ctx()).dialog_heading));
-                    web_checkbox(ui, &mut cfg.show_piano_notes, &names.4, 14.0);
-                    web_checkbox(ui, &mut cfg.hide_piano, &names.5, 14.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Highlighted notes:").size(14.0));
-                        let cur = if cfg.highlight_scale_notes.is_empty() { "No highlighted notes".to_string() } else { cfg.highlight_scale_notes.clone() };
-                        let mut items: Vec<&str> = vec!["No highlighted notes"];
-                        items.extend(crate::piano::SCALES.iter().map(|(n, _)| *n));
-                        if let Some(i) = dropdown(ui, "hl_scale", 170.0, 13.0, &cur, &items) {
-                            cfg.highlight_scale_notes = if i == 0 { String::new() } else { items[i].to_string() };
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(t("Misc")).size(16.0).underline().color(Theme::current(ui.ctx()).dialog_heading));
-                    web_checkbox(ui, &mut cfg.force_dark_bg, &names.6, 14.0);
-                    web_checkbox(ui, &mut cfg.hide_cursors, &names.7, 14.0);
-                    web_checkbox(ui, &mut cfg.hide_bots, &names.8, 14.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Theme:").size(14.0));
-                        let cur = crate::theme::ThemeId::from_key(&cfg.theme);
-                        let labels: Vec<&str> = crate::theme::ThemeId::ALL.iter().map(|t| t.label()).collect();
-                        if let Some(i) = dropdown(ui, "theme", 150.0, 13.0, cur.label(), &labels) {
-                            cfg.theme = crate::theme::ThemeId::ALL[i].key().to_string();
-                        }
-                    });
-                    ui.add_space(14.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if yellow_button(ui, &names.9) {
-                            ok = true;
-                        }
-                    });
-                }) {
-                    ok = true;
-                }
-                if before.force_dark_bg != self.cfg.force_dark_bg || before.theme != self.cfg.theme {
+                let th = Theme::current(ctx);
+                let before = serde_json::to_string(&self.cfg).unwrap_or_default();
+                let (force_dark, theme_key) = (self.cfg.force_dark_bg, self.cfg.theme.clone());
+                let ok_text = self.i18n.t("Ok");
+                let action = {
+                    let i18n = &self.i18n;
+                    let tr = |k: &str| i18n.t(k);
+                    settings_modal(ctx, &th, &mut self.cfg, &tr, &ok_text)
+                };
+                if force_dark != self.cfg.force_dark_bg || theme_key != self.cfg.theme {
                     let bg = match &self.channel {
                         Some(c) => self.channel_bg(&c.settings),
                         None => self.theme().default_bg,
                     };
                     self.bg_target = bg;
                 }
-                if ok {
+                // "Changes apply right away": every change is saved as it is made
+                if serde_json::to_string(&self.cfg).unwrap_or_default() != before {
                     self.save_local_storage();
-                    keep = false;
+                }
+                match action {
+                    SettingsAction::None => {}
+                    SettingsAction::Close => {
+                        keep = false;
+                        ctx.data_mut(|d| d.remove::<usize>(Id::new("settings_tab")));
+                    }
+                    SettingsAction::Button(id) => {
+                        keep = false;
+                        ctx.data_mut(|d| d.remove::<usize>(Id::new("settings_tab")));
+                        self.on_button(id);
+                    }
                 }
             }
             Dialog::RoomList => {

@@ -66,9 +66,11 @@ impl ThemeId {
                 dd_new: c(0x11, 0x11, 0x11),
                 dd_new_hover: c(0x33, 0x33, 0x33),
                 // .dialog: frontend-main #222 / #555; mppnet-experimental `background: #111; border: 1px solid #aaa; box-shadow: 0 0 60px #000`
-                dialog_fill: if self == ThemeId::NextFrontend { c(0x11, 0x11, 0x11) } else { c(0x22, 0x22, 0x22) },
-                dialog_stroke: if self == ThemeId::NextFrontend { c(0xaa, 0xaa, 0xaa) } else { c(0x55, 0x55, 0x55) },
+                dialog_fill: if self == ThemeId::NextFrontend { Color32::from_rgba_unmultiplied(0x11, 0x11, 0x11, 217) } else { c(0x22, 0x22, 0x22) },
+                dialog_stroke: if self == ThemeId::NextFrontend { Color32::from_white_alpha(40) } else { c(0x55, 0x55, 0x55) },
                 dialog_glow: if self == ThemeId::NextFrontend { 60 } else { 8 },
+                modern_modals: self == ThemeId::NextFrontend,
+                accent: c(0x4a, 0x90, 0xe2),
                 submit_text: Color32::BLACK,
                 dialog_text: Color32::WHITE,
                 dialog_shadow: c(0x44, 0x44, 0x44),
@@ -132,6 +134,8 @@ impl ThemeId {
                 dialog_fill: c(0xcc, 0xdd, 0xcc),
                 dialog_stroke: c(0x99, 0xaa, 0x99),
                 dialog_glow: 8,
+                modern_modals: false,
+                accent: c(0x4a, 0x90, 0xe2),
                 submit_text: Color32::WHITE,
                 dialog_text: Color32::WHITE,
                 dialog_shadow: c(0x44, 0x44, 0x44),
@@ -211,6 +215,10 @@ pub struct Theme {
     pub dialog_shadow: Color32,
     /// `box-shadow` blur radius of `.dialog`
     pub dialog_glow: u8,
+    /// rounded, translucent dialogs with a title bar and flat controls (NextFrontend)
+    pub modern_modals: bool,
+    /// highlight colour of modern dialogs (tab underline, check marks, selections); set from the config at runtime
+    pub accent: Color32,
     /// text colour of the yellow submit button
     pub submit_text: Color32,
     pub notif_fill: Color32,
